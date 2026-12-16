@@ -14,6 +14,8 @@ try:
     from eucentric import adjust
     from diffraction_alignment import align_diffraction
     from lens_drift import magnification_walk, update_position
+    from probe_lock import ProbeLock, prealign, fresh_screen
+    from illumination import calibrate_hole, survey, steer
 finally:
     sys.path.pop(0)
 
@@ -30,27 +32,33 @@ def reset(m):
     o.focusing.tem.defocus=0.
 
 def orient(m,out,sample,df,size,limit=None,short_method=None,correct_optics=False,
-           follow_initial=False,adaptive=False):
+           follow_initial=False,adaptive=False,*,early=None,reference=None):
     start=time.perf_counter()
     o=m.optics
     # Blank the column for a screen cycle before condensing. Keep the
     # fluorescent screen inserted throughout the diffraction series.
-    o.blank()
-    m.detectors.screen.retract()
-    m.detectors.screen.insert()
-    o.unblank()
+    fresh_screen(m)
     radius=21 if sample.startswith('nanotubes') else 17 if size<20 else 23
     observe("condense", radius=radius)
-    actual_radius=condense(m,radius,compact=adaptive)
-    observe("calibrate")
     calibration={}
-    proj,tau=calibrate(m,adaptive_log=calibration) if adaptive else calibrate(m)
-    observe("calibrated", tau=tau)
-    initial_tilt=tau.copy()
-    aligned=False
-    if correct_optics:
-        proj,tau,aligned=align_diffraction(m,out,proj,tau,df,radius,compact=adaptive)
-    offset=initial_tilt*df*.001 if aligned or df < -10000 else np.zeros(2)
+    lock=None
+    if early is not None:
+        lock=ProbeLock(m,out,reference,df,radius,early)
+        actual_radius=lock.prepare()
+        proj,tau,initial_tilt=early['proj'],early['tau'],early['initial']
+        aligned=True
+        calibration.update(prealigned=True)
+    else:
+        actual_radius=condense(m,radius,compact=adaptive)
+        observe("calibrate")
+        proj,tau=calibrate(m,adaptive_log=calibration) if adaptive else calibrate(m)
+        observe("calibrated", tau=tau)
+        initial_tilt=tau.copy()
+        aligned=False
+        if correct_optics:
+            proj,tau,aligned=align_diffraction(m,out,proj,tau,df,radius,compact=adaptive)
+    survey_tilt=tau if early is not None else initial_tilt
+    offset=survey_tilt*df*.001 if aligned or df < -10000 else np.zeros(2)
     if not aligned and np.any(offset):
         o.deflectors.beam_shift=point(xy(o.deflectors.beam_shift)+offset*1e-9)
     np.save(out/'cal.npy',[proj,tau])
@@ -58,7 +66,8 @@ def orient(m,out,sample,df,size,limit=None,short_method=None,correct_optics=Fals
         calibration.update(seconds=time.perf_counter()-start,verified=bool(aligned))
         (out/'calibration.json').write_text(json.dumps(calibration,indent=2))
     t0=time.perf_counter()
-    short = short_method(m,out,proj,tau) if short_method is not None else None
+    options=dict(lock=lock) if lock is not None else {}
+    short = short_method(m,out,proj,tau,**options) if short_method is not None else None
     method='rocking'
     if short is None:
         goal,last,vec,chosen,mat,uvw = full_scan(m,out,sample,proj,tau)
@@ -87,13 +96,22 @@ def orient(m,out,sample,df,size,limit=None,short_method=None,correct_optics=Fals
         raise ValueError('Final stage readback outside tolerance')
     observe("tilted", actual=final)
     print('target',np.degrees(goal),'actual',np.degrees(final))
+    recovery={}
+    if lock is not None and lock.recovered is not None:
+        measured,delta=lock.recovered
+        recovery=dict(recovered_offset_nm=delta,recovery_age_s=time.monotonic()-measured)
+    # A verified illumination axis applies to both projector modes. Keep its
+    # actual readback through the final exposure, including the measured residual.
+    imaging_tilt=(early['setting'] if early is not None and optical else
+                  residual-initial_tilt-(tau if aligned else 0))
     return dict(alpha_beta_rad=final.tolist(),vectors=vec.tolist(),used=chosen.tolist(),
                 phase=mat,uvw=uvw.tolist() if uvw is not None else None,
                 method=method,orientation_s=time.perf_counter()-t0,
                 pole_rad=pole.tolist(),residual_mrad=residual.tolist(),optical_target=optical,
                 tilt_mrad=initial_tilt.tolist(),optics_aligned=aligned,
-                imaging_setting_mrad=(residual-initial_tilt-(tau if aligned else 0)).tolist(),
-                beam_radius_nm=actual_radius,offset_nm=offset.tolist())
+                survey_tilt_mrad=survey_tilt.tolist(),
+                imaging_setting_mrad=imaging_tilt.tolist(),
+                beam_radius_nm=actual_radius,offset_nm=offset.tolist(),**recovery)
 
 
 def full_scan(m,out,sample,proj,tau):
@@ -162,7 +180,7 @@ def screen_illumination(m):
 def next_field(m, reference, out, existing):
     """Preserve a failed empty survey, then leave its field with optics reset."""
     root=out.resolve()
-    files=[f for pattern in ('series','cal.npy','calibration.json','optics.json',
+    files=[f for pattern in ('series','cal.npy','calibration.json','probe',
                             'zones.json','search_camera.json','search[0-9]*.npy',
                             'search[0-9]*.png','wide.npy','wide[0-9]*.png','track[0-9]*.npy')
            for f in root.glob(pattern)]
@@ -205,35 +223,52 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
     if limit is not None:
         m.optics.deflectors.beam_tilt=point([0,0])
     m.specimen.stage.absolute_move(StagePosition(z=0.))
+    early=None
+    if adaptive and correct_optics:
+        early=prealign(m,out)
+        mark('initial_optical_alignment')
     observe("height",screen_first=screen_height)
-    height=adjust(m,out,precise=True,screen_first=screen_height,joint=adaptive)
+    height=adjust(m,out,precise=True,screen_first=screen_height,joint=adaptive,enter_search=True)
     mark('initialization_and_height')
+    if early is not None:
+        fresh_screen(m)
+        broad=calibrate_hole(m,out,early['profiles'],150)
+        survey(m,broad)
+        mark('aperture_imaging')
     existing={f.name for f in out.iterdir()}
     for attempt in range(2):
         observe("search")
-        tilt(m,[0,0],True)
+        if np.linalg.norm(tilt(m,[0,0],True))>.0002:
+            raise ValueError('Search tilt outside tolerance')
         df,size,reference=centre(m,sample,out)
         reference_time=time.monotonic()
         mark('survey_and_center')
         shift=xy(m.optics.deflectors.image_shift)
         try:
-            result=orient(m,out,sample,df,size,limit,short_method,correct_optics,follow_initial,adaptive)
+            result=orient(m,out,sample,df,size,limit,short_method,correct_optics,follow_initial,adaptive,
+                          early=early,reference=reference)
+            if 'recovery_age_s' in result:
+                reference_time=time.monotonic()-result['recovery_age_s']
         except NoDiffraction:
             if not adaptive or attempt:
                 raise
         else:
             break
         finally:
-            reset(m)
-            if correct_optics:
-                m.optics.deflectors.beam_tilt=point([0,0])
+            if early is not None:
+                survey(m,broad)
+            else:
+                reset(m)
+                if correct_optics:
+                    m.optics.deflectors.beam_tilt=point([0,0])
             mark('optics_diffraction_and_tilt')
         next_field(m,reference,out,existing)
     result['empty_surveys']=attempt
     if check_position:
         observe("relock",hold_tilt=hold_tilt)
     corrected=relock(m,reference,df,result,out,hold_tilt=hold_tilt,
-                     reference_time=reference_time,predict=adaptive) if check_position else None
+                     reference_time=reference_time,predict=adaptive,
+                     shared_optics=early is not None) if check_position else None
     registered_at=time.monotonic()
     mark('registration_and_drift')
     result.update(height=height,size_nm=size)
@@ -249,7 +284,10 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
     (out/'orientation.json').write_text(json.dumps(result,indent=2))
     observe("hrtem", mag=final_mag, size=image_size,lens=result.get('relock',{}).get('lens_nm'))
     set_mag(m,final_mag)
-    if limit is not None:
+    if early is not None:
+        # The same calibrated beam tilt is already active for the held view.
+        steer(m.optics.deflectors,'beam_tilt',np.asarray(result['imaging_setting_mrad'])*1e-3)
+    elif limit is not None:
         m.optics.deflectors.beam_tilt=point(result['imaging_setting_mrad'],1e-3)
     m.optics.intensity=.59
     if corrected is None:

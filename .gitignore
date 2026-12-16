@@ -10,6 +10,8 @@ private/
 outputs/
 runs/
 zone_axis_runs/
+demo_au/live-path.txt
+demo_au/record-path.txt
 *.log
 *.npy
 *.npz

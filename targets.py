@@ -613,7 +613,8 @@ def needle_relock(before, after, px, angle, ab, offset, expected, *, profile_vie
                 levels=[ref[2], found[2]])
 
 
-def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predict=False):
+def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predict=False,
+           shared_optics=False):
     from nanobeam import point
     from rocking import tilt
     before,px,offset,mag,angle=reference
@@ -632,14 +633,19 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
         raise ValueError('Unexpected tilt before in-place registration')
     try:
         set_mag(m,mag)
-        # With the measured tilt nulled the reference plane no longer
-        # moves with defocus. Keep the original beam-shift setting at zero.
-        m.optics.deflectors.beam_tilt=point(-np.array(result['tilt_mrad']),1e-3)
+        # The shared path is already at the tilt used for the survey reference.
+        if not shared_optics:
+            m.optics.deflectors.beam_tilt=point(-np.array(result['tilt_mrad']),1e-3)
         m.optics.focusing.tem.defocus=df*1e-9
-        m.optics.intensity=.65 if mag<46000 else .62
+        level=.65 if mag<46000 else .62
+        if not shared_optics or m.optics.intensity!=level:
+            m.optics.intensity=level
         timed = predict and hold_tilt
         overview=None
-        expected=offset+np.array(result['tilt_mrad'])*df*.001
+        expected=offset+np.array(result.get('survey_tilt_mrad',result['tilt_mrad']))*df*.001
+        # The jump that caused loss has already been measured. Do not
+        # extrapolate it as ongoing drift while the HRTEM frame is computed.
+        expected=expected+np.asarray(result.get('recovered_offset_nm',[0.,0.]))
         if timed:
             sequence=SearchSeries()
             timing={}
@@ -768,7 +774,8 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
             return expected
         return new+lead if valid else None
     finally:
-        m.optics.deflectors.beam_tilt=point([0,0])
+        if not shared_optics:
+            m.optics.deflectors.beam_tilt=point([0,0])
         m.optics.focusing.tem.defocus=0.
         if not hold_tilt:
             travel(np.zeros(2),goal)

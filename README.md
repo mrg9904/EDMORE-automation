@@ -2,11 +2,13 @@
 
 **Autonomous nanoparticle search and zone-axis alignment on the EDMORE Titan 300 digital twin.**
 
-ML in Microscopy Hackathon 3 · [Challenge 3.11](https://github.com/christophys/MLM3_Challenges/tree/61944f05ee840f854a03db4bc7a3e970e3019c5f/tem_zone_axis) · Hanyu Fu · `release01`
+ML in Microscopy Hackathon 3 · [Challenge 3.11](https://github.com/christophys/MLM3_Challenges/tree/61944f05ee840f854a03db4bc7a3e970e3019c5f/tem_zone_axis) · Hanyu Fu
 
 The controller finds an isolated particle, measures its orientation from nano-beam diffraction, tilts the stage to a low-index zone axis and records an HRTEM image. It uses one entry point for all eight specimens. Decisions use AutoScript readbacks, the specimen name, known lattice data and acquired images. The evaluator runs separately.
 
-**Local benchmark** · 91.25/100 mean score across 128 runs · 0.0119 mrad median optical-axis error · 4.64% median centre offset in the evaluator's check frame. [Read the results and limitations](docs/benchmark.md) or [inspect the individual scores](docs/benchmark.csv).
+**Current controller** · Calibrates the 150 µm and 50 µm C2 apertures separately, keeps beam tilt and condenser stigmation across mode changes, and checks the original target if diffraction disappears. [Run the Au demo and inspect C2 alignment](demo_au/README.md).
+
+**Historical benchmark** · [release01](https://github.com/mrg9904/EDMORE-automation/tree/81fb07a08a7666f1e852e52fb63164cc73251fcd) averaged 91.25/100 across 128 local evaluations. The gallery and [benchmark data](docs/benchmark.md) below refer to that version.
 
 | Au nanoparticles | MgO cubes | Small MgO cubes | Fe oxide core–shell |
 |:---:|:---:|:---:|:---:|
@@ -20,8 +22,9 @@ The controller finds an isolated particle, measures its orientation from nano-be
 
 ```mermaid
 flowchart TD
-    A["Measure eucentric height from paired tilt images"] --> B["Find and centre an isolated target"]
-    B --> C["Condense the beam and calibrate the diffraction centre"]
+    P["Pre-align illumination and the diffraction origin"] --> A["Measure eucentric height from paired tilt images"]
+    A --> B["Centre the 150 µm C2 aperture and select a target"]
+    B --> C["Centre the 50 µm aperture and verify the probe on the target"]
     C --> D["Acquire an initial four-view Flucam survey"]
     D --> E{"Is the orientation supported by the data?"}
     E -->|Yes| F["Refine the zone axis and verify stage readback"]
@@ -95,13 +98,15 @@ The harness reports fractions. Multiply a sample's `score` by 100 for points. **
 
 ## Entry point and artifacts
 
-Submit [`zones_solution.py`](zones_solution.py) as the entry point and keep the other 17 modules listed in [SOURCES.sha256](SOURCES.sha256) beside it. The harness calls `run(microscope, sample, out_dir)` after loading the specimen. The function returns an `images` list and orientation metadata.
+Submit [`zones_solution.py`](zones_solution.py) as the entry point and keep the other 19 modules listed in [SOURCES.sha256](SOURCES.sha256) beside it. The harness calls `run(microscope, sample, out_dir)` after loading the specimen. The function returns an `images` list and orientation metadata.
 
 | File within the sample directory | Contents |
 |---|---|
 | `hrtem.npy` | Unmodified 2D detector array, readable with `numpy.load` |
 | `frame.json` | Pixel size in nm, magnification, camera settings and timing |
 | `height.json` | Paired-tilt height measurements |
+| `apertures.json`, `c2-150.npy`, `c2-50.npy` | C2 drive positions, measured beam walk and raw Flucam frames |
+| `probe/checks.json` | Target registration, probe footprint and direct-spot verification |
 | `series/`, `zones.json` | Diffraction frames, measured angles and indexing decisions |
 | `orientation.json` | Stage target, registration and drift estimates |
 

@@ -13,7 +13,8 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_controller_bytes():
     lines = (ROOT / "SOURCES.sha256").read_text(encoding="utf-8").splitlines()
     expected = {name: digest for digest, name in (line.split() for line in lines)}
-    assert len(expected) == 18
+    assert len(expected) == 20
+    assert {"illumination.py", "probe_lock.py"} <= set(expected)
     assert {p.name for p in ROOT.glob("*.py")} == set(expected)
     for name, digest in expected.items():
         assert hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest, name

@@ -3,3 +3,4 @@
 /*.py -text
 *.png binary
 *.jpg binary
+*.cmd text eol=crlf

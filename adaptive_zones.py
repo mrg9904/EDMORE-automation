@@ -12,6 +12,7 @@ from microscope import observe
 from nanobeam import flu, length
 from orientation import peaks, project, reflections, rot, index_mixture, intersections
 from rocking import tilt, NoDiffraction
+from probe_lock import TargetLost
 from zones_refine import refine, UnreliableZone
 
 PHASES = {'Au': 'Au', 'FeOx': 'Fe2O3', 'MgO': 'MgO', 'Ag': 'Ag',
@@ -224,7 +225,77 @@ def new_log():
                 fits=[],pairs=[],centers=[],accepted=False)
 
 
-def acquire_adaptive(m,out,proj,tau,*,sample):
+class RestartSurvey(Exception):
+    """Discard an interrupted fit without losing the raw acquisition history."""
+
+
+def shared_spots(reference,current):
+    """One-to-one matches at identical stage angles, in mrad."""
+    if not len(reference) or not len(current):
+        return 0
+    distances,index=cKDTree(current[:,:2]).query(reference[:,:2])
+    return len(np.unique(index[distances<.25]))
+
+
+class SignalWatch:
+    def __init__(self,lock,log):
+        self.lock,self.log=lock,log
+        self.events=log.setdefault('signal_checks',[])
+        self.empty=0
+        self.anchor=None
+        self.recoveries=0
+        self.threshold=3
+
+    def check(self,angle,spots,read):
+        if len(spots):
+            self.empty=0
+            self.threshold=3
+            if self.anchor is None or len(spots)>len(self.anchor[1]):
+                self.anchor=(angle.copy(),spots.copy(),self.log['frames'])
+            return False
+        self.empty+=1
+        if self.empty<(6 if self.anchor is None else self.threshold):
+            return False
+        event=dict(frame=self.log['frames'],empty=self.empty,verified=False)
+        self.events.append(event)
+        observe('signal_loss',empty=self.empty,has_anchor=self.anchor is not None)
+        self.empty=0
+        if self.anchor is not None:
+            ab,known,index=self.anchor
+            event.update(reference_frame=index,reference_spots=len(known))
+            required=min(3,len(known))
+            matches=shared_spots(known,read(ab,'reference_check'))
+            event['before_matches']=matches
+            if matches>=required:
+                # A weak angular interval is not loss of the original field.
+                event.update(verified=True,action='reference_visible')
+                self.threshold=8
+                observe('signal_verified',matches=matches,recovered=False)
+                return True
+        elif self.recoveries:
+            raise TargetLost('No measurable reflections after registration and six fresh views')
+        if self.recoveries>=2:
+            event['action']='recovery_limit'
+            raise TargetLost('Repeated diffraction loss after two recoveries')
+        self.recoveries+=1
+        event['action']='recenter'
+        self.lock.verify('signal_loss')
+        if self.anchor is not None:
+            matches=shared_spots(known,read(ab,'recovery_verify'))
+            event['after_matches']=matches
+            if matches<required:
+                raise TargetLost('Original diffraction pattern did not return after registration')
+            event['verified']=True
+            observe('signal_verified',matches=matches,recovered=True)
+        else:
+            event['action']='retry_empty_field'
+        self.threshold=3
+        # Keep a proven anchor across restarts. An initially empty survey
+        # cannot claim a verified recovery until its first real reflection.
+        raise RestartSurvey
+
+
+def acquire_adaptive(m,out,proj,tau,*,sample,lock=None):
     start = time.perf_counter()
     directory = out/'series'
     directory.mkdir()
@@ -244,7 +315,8 @@ def acquire_adaptive(m,out,proj,tau,*,sample):
     log['prefer_directional'] = True
     def remeasure(i):
         return measure_spots(np.load(directory/f'{i}.npy'),cl,proj,tau)
-    def acquire(target,kind):
+    watch=SignalWatch(lock,log) if lock is not None else None
+    def capture(target,kind):
         nonlocal previous
         if not np.isfinite(target).all() or np.any(abs(target)>np.deg2rad([69,29])):
             raise UnreliableZone('Outside working range')
@@ -262,16 +334,47 @@ def acquire_adaptive(m,out,proj,tau,*,sample):
         log['lengths_m'].append(cl)
         log['exposure_s'].append(seconds)
         log['frames'] += 1
-        square = 'MgO' in materials(sample) and 'square_rejection' not in log
+        square = ('MgO' in materials(sample) and 'square_rejection' not in log
+                  and kind not in ('reference_check','recovery_verify'))
         spots = (peaks if square else measure_spots)(image,cl,proj,tau)
         observe('zones_frame',kind=kind,number=log['frames'],ab=previous,spots=len(spots),image=image)
-        return previous,spots
+        return previous,spots,image
+
+    def check_view(target,kind):
+        return capture(target,kind)[1]
+
+    def acquire(target,kind):
+        ab,spots,image=capture(target,kind)
+        if watch is not None and kind!='bracket':
+            measured=(measure_spots(image,cl,proj,tau) if 'MgO' in materials(sample)
+                      and 'square_rejection' not in log else spots)
+            if watch.check(ab,measured,check_view):
+                # The reference visit changed the angle and the last frame ID.
+                ab,spots,_=capture(target,kind)
+        return ab,spots
 
     observe('zones_start')
     try:
-        pole,vec,chosen,mat,uvw,method = solve(sample,acquire,tau,log,remeasure=remeasure)
+        while True:
+            try:
+                pole,vec,chosen,mat,uvw,method = solve(sample,acquire,tau,log,remeasure=remeasure)
+                break
+            except RestartSurvey:
+                # Never mix stale, partially illuminated measurements with
+                # measurements after recovery, including opposite-pair ratios.
+                keep=('frames','stages','lengths_m','exposure_s','signal_checks','attempts',
+                      'extractor','check_coverage','early_check','four_view_projection',
+                      'check_empty','redundant_probe','prefer_directional')
+                log.setdefault('attempts',[]).append({k:v for k,v in log.items() if k not in keep})
+                state={k:log[k] for k in keep}
+                log.clear()
+                log.update(new_log(),**state)
+                observe('survey_restart')
         log.update(method=method,phase=mat,accepted=method!='rocking',pole_deg=np.degrees(pole).tolist())
         return pole,previous,vec,chosen,mat,uvw,method
+    except (TargetLost,NoDiffraction) as exc:
+        log['reason']=str(exc)
+        raise
     finally:
         log.update(seconds=time.perf_counter()-start,scan_views=len(log['scan_frames']))
         (directory/'ab.json').write_text(json.dumps(angles))

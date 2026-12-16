@@ -180,8 +180,28 @@ def measure(before, after, px_nm, alpha0, alpha1, beta0=None, beta1=None, *, joi
         return pair
     if off > 2.5 + abs(along)*0.04:
         raise RegistrationError(f"Off-axis motion ({off:.2f} px)")
-    return dict(height_nm=along*px_nm/lever, shift_px=shift.tolist(), correlation=score,
+    result=dict(height_nm=along*px_nm/lever, shift_px=shift.tolist(), correlation=score,
                 transverse_px=off, delta_sin=lever, constrained=constrained)
+    if joint:
+        competitors=corr.copy()
+        competitors[max(0,y-10):y+11,max(0,x-10):x+11]=0
+        result['runner_up']=float(competitors.max())
+    return result
+
+
+def reliable_coarse(pair):
+    """Skip the short recheck only for an unambiguous, on-axis match."""
+    if pair.get('constrained') or pair.get('error'):
+        return False
+    score=pair['correlation']
+    if score>.65:
+        return True
+    # Large shifts reduce the overlap even for a unique peak. Retain the
+    # check near the search boundary and for barely resolved displacements.
+    shift=np.abs(pair.get('shift_px',[0.,0.]))
+    return bool(score>=.50 and 12.<=shift.max()<150. and
+                pair.get('runner_up',1.)<.55*score and
+                pair.get('transverse_px',np.inf)<1.0)
 
 
 def _return_alpha(stage, alpha):
@@ -216,7 +236,7 @@ def screen_height_frame(m):
     return frame,px,dict(detector='Flucam',screen_s=seconds,current_A=current)
 
 
-def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False):
+def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_search=False):
     """Correct Z before target selection. Verify with a fresh pair at fixed Z."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -232,6 +252,7 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False):
     series=HeightSeries()
     fine_pair = None
     repeated = False
+    complete = False
 
     def take(m):
         if use_screen:
@@ -327,9 +348,11 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False):
         steps.extend([('fine', fine, 2500), ('verify', -fine if precise else initial.a, 80)])
         while steps:
             label,angle,bound=steps.pop(0)
-            if (label=='check' and trace[-1]['correlation']>.65 and
-                    not trace[-1].get('constrained')):
-                continue
+            if label=='check':
+                skip=reliable_coarse(trace[-1]) if joint else trace[-1]['correlation']>.65
+                trace[-1]['recheck_required']=not skip
+                if skip:
+                    continue
             focus.defocus = -initial.z if label == 'coarse' else SURVEY_DEFOCUS
             observe("pair", label=label, angle=angle)
             pair = tilt_pair(label, angle)
@@ -375,12 +398,16 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False):
                 pair["new_z_m"] = stage.position.z
                 observe("height_move", value=pair["new_z_m"], correction=correction,
                         fraction=pair.get("verify_fraction"),joint=fit)
+        complete=True
         return dict(residual_nm=trace[-1]["height_nm"], z_m=stage.position.z,
                     preflights=series.checks,ceta_images=series.images,
                     trace=str(out/"height.json"))
     finally:
         try:
-            if precise:
+            if precise and complete and enter_search:
+                # The next operation drives both axes directly to zero.
+                pass
+            elif precise:
                 from rocking import tilt
                 tilt(m, [initial.a,initial.b], True)
             else:

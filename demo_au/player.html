@@ -1,0 +1,135 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AutoZoneAxis | Gold nanoparticle walkthrough</title>
+<style>
+:root{color-scheme:dark;--blue:#8dc8ff;--sea:#80e5c3;--line:#364456;--dim:#adbdce}
+*{box-sizing:border-box}body{margin:0;font:15px/1.46 'Segoe UI',system-ui,sans-serif;background:#0d1219;color:#ecf4fc}
+main{width:min(1550px,100%);margin:auto;padding:18px 22px}header,.bar,figcaption,.controls,.top{display:flex;align-items:center;justify-content:space-between;gap:10px}
+h1,h2,p,figure{margin:0}h1{font-size:clamp(17px,2vw,25px);line-height:1.3}header{flex-wrap:wrap;margin-bottom:16px}
+.small,small{font-size:13px;color:var(--dim)}.tag{font:600 11px Consolas,monospace;letter-spacing:1.4px;color:var(--sea);display:block;margin-bottom:5px}
+button,select{cursor:pointer;border:1px solid #48596b;border-radius:4px;background:#202d3b;color:inherit;padding:8px 14px;font:inherit}
+button:hover,select:hover{border-color:var(--blue)}button:disabled{opacity:.45;cursor:default}button:focus-visible{outline:2px solid var(--sea)}
+nav{display:grid;grid-template-columns:repeat(9,minmax(0,1fr));gap:4px;margin-bottom:16px}nav button{text-align:left;padding:7px 9px;border-radius:3px;background:#17212c;border:1px solid #243345;border-top:3px solid #425266;color:#c6d4e2;font-weight:500}
+nav b{font:12px Consolas,monospace;color:var(--dim);margin-right:7px}nav .past{border-top-color:#3c9379}nav .active{background:#193f67;border-color:#3a6c9f;border-top-color:#81c3ff;color:white}nav .active b{color:var(--blue)}
+.workspace{display:grid;grid-template-columns:1fr 1fr .93fr;gap:12px;align-items:stretch}
+figure,aside{border:1px solid var(--line);min-width:0;border-radius:6px;overflow:hidden;background:#111b26}
+figure{display:grid;grid-template-rows:auto 1fr auto}figcaption,.top{padding:10px 14px;background:linear-gradient(180deg,#243244,#1c2835);font-weight:600}
+figcaption small{font:12px Consolas,monospace;white-space:nowrap}.canvas{position:relative;aspect-ratio:1;width:100%;align-self:center;background:black;display:grid;place-items:center}
+.canvas img{position:absolute;inset:0;width:100%;height:100%;object-fit:contain;cursor:zoom-in}
+.empty{text-align:center;color:var(--dim);max-width:240px}.under{padding:10px 12px;color:var(--dim);font-size:13px;min-height:42px;overflow-wrap:anywhere}
+aside{display:flex;flex-direction:column}.top{color:var(--blue);font:600 14px Consolas,monospace}
+h2{font-size:clamp(18px,1.6vw,23px);line-height:1.25;padding:15px 16px 6px}
+.block{padding:6px 16px 12px}.block p{font:16px/1.43 Consolas,monospace;overflow-wrap:anywhere}
+.block b{display:block;font:600 12px Consolas,monospace;letter-spacing:1px;margin:6px 0;color:var(--blue)}#purpose b{color:var(--sea)}
+#readout{padding:12px 16px;border-top:1px solid #27374a;background:#0b131d;min-height:58px;color:#ffd28e;font:14px/1.5 Consolas,monospace;margin-top:auto}
+.controls{flex-wrap:wrap;justify-content:flex-start}.controls .active{background:#2663a3;border-color:#5397d4}.controls #play{min-width:131px}
+#seek{flex:1;min-width:100px;accent-color:var(--blue);cursor:pointer}#timer{color:#ffcf82;font-variant-numeric:tabular-nums}
+.bar{font:14px Consolas,monospace;flex-wrap:wrap;margin:16px 0 10px}.bar span:first-child{color:var(--blue)}
+details{margin-top:14px;padding:10px 14px;border:1px solid var(--line);background:#0a1017;border-radius:4px}summary{cursor:pointer;color:#b4c8dc}
+pre{white-space:pre-wrap;overflow-wrap:anywhere;color:#cae5f3;max-height:315px;overflow:auto;font:14px/1.5 Consolas,monospace}
+footer{display:flex;flex-wrap:wrap;justify-content:space-between;gap:8px;margin-top:14px;color:var(--dim);font-size:13px}
+dialog{background:#070d15;border:1px solid #405268;color:white;max-width:97vw;max-height:97vh;padding:10px}
+dialog::backdrop{background:#000c}dialog img{display:block;max-width:91vw;max-height:82vh;object-fit:contain}
+dialog button{margin:8px 0 0;width:100%}
+@media(min-width:1100px) and (max-height:830px){main{width:min(1280px,100%);padding:10px 20px}nav,header{margin-bottom:10px}.canvas{max-height:53vh}.block p{font-size:15px}}
+@media(max-width:1110px){nav b{display:block}nav button{font-size:13px}.workspace{gap:7px}.block p{font-size:14px}.top,figcaption{padding:8px;font-size:13px}.block{padding:5px 10px}.under{font-size:12px;padding:6px}.controls{gap:6px}.controls button{font-size:14px}}
+@media(max-width:870px){main{padding:10px}nav{grid-template-columns:repeat(3,1fr);gap:3px}nav b{display:inline}.workspace{grid-template-columns:1fr 1fr}aside{grid-column:1/-1}figcaption small{display:none}nav button{padding:3px 8px}.bar{font-size:12px}.block{padding:4px 9px}h2{padding:8px 10px 0}header{margin-bottom:9px}.top{font-size:12px}.small{font-size:12px}#readout{min-height:0}.controls button{padding:6px 9px}}
+</style>
+<main>
+<header><div><span class="tag">AUTOZONEAXIS &nbsp; / &nbsp; RECORDED TWIN SESSION</span><h1>Gold nanoparticle &nbsp;·&nbsp; Zone-axis alignment</h1></div>
+<div class="small" id="specimen"></div></header>
+<nav id="chapters" aria-label="Jump to a stage"></nav>
+<div class="workspace">
+<figure><figcaption>Digital Twin <small id="mode"></small></figcaption>
+<div class="canvas"><img id="twin" alt="Recorded Twin screen" tabindex="0"></div><div class="under" id="status"></div></figure>
+<figure><figcaption>Last acquisition <small id="frameID"></small></figcaption>
+<div class="canvas"><div class="empty" id="empty">Waiting for the first exposure</div><img id="image" hidden alt="Latest detector acquisition" tabindex="0"></div><div class="under" id="label"></div></figure>
+<aside aria-live="polite"><div class="top"><span>TERMINAL</span><span id="no"></span></div><h2 id="stage"></h2>
+<div class="block"><b>ACTION</b><p id="action"></p></div>
+<div class="block" id="purpose"><b>MOTIVATION</b><p id="why"></p></div>
+<div id="readout"></div>
+</aside></div>
+<div class="bar"><span id="count"></span><input type="range" min="0" value="0" id="seek" aria-label="Operation number"><span id="timer"></span></div>
+<div class="controls"><button id="prev">← Back</button><button id="play" class="active">Pause · Space</button><button id="next">Next →</button>
+<button id="restart">Restart</button><button id="final">Final HRTEM</button><button id="panel">JEOL controls</button></div>
+<footer><span>Five seconds per action. Space pauses or resumes. Arrow keys step through the recording.</span>
+<span>Select a stage to jump. Click an image to inspect it.</span></footer>
+<details id="logs"><summary>Terminal history</summary><pre id="log"></pre></details>
+</main>
+<dialog id="zoom"><img id="detail" alt="Enlarged experiment view"><button id="close">Close · Esc</button></dialog>
+<script>
+const {events,info,assets}=/*DATA*/;
+const $=id=>document.getElementById(id),words=(k,s)=>$(k).textContent=s;
+const stages=info.tabs.map((label,j)=>{
+ const b=document.createElement('button'),i=events.findIndex(d=>d.step===j+1)
+ b.innerHTML='<b>0'+(j+1)+'</b>'+label;b.title=info.stages[j];b.disabled=i<0
+ b.onclick=()=>move(i,false);$('chapters').appendChild(b);return b
+})
+words('specimen','Titan 300  /  300 kV  /  Au on holey carbon  /  Seed '+info.seed+'  /  '+info.version)
+const full=info.interval_s*1000, end=events.length-1
+let index=0, playing=true, remaining=full, last=performance.now()
+const number=i=>String(i).padStart(3,'0')
+function time(){
+ words('timer',playing?'Next in '+(Math.ceil(remaining/100)/10).toFixed(1)+' s':index===end?'Complete':'Paused')
+ words('play',playing?'Pause · Space':index===end?'Play again':'Play · Space')
+}
+function historyLog(){
+ if(!$('logs').open)return
+ words('log',events.slice(0,index+1).map(d=>number(d.n)+'  ACTION      '+d.action+'\n     MOTIVATION  '+d.why+(d.extra?'\n     DATA        '+d.extra:'')).join('\n\n'))
+ $('log').scrollTop=$('log').scrollHeight
+}
+function move(i,go=false){
+ index=Math.min(end,Math.max(0,i));remaining=full;last=performance.now();playing=go&&index<end
+ const d=events[index];let f=index;while(f>=0&&!events[f].frame)f--
+ $('twin').src=assets[d.screen];$('image').hidden=f<0;$('empty').hidden=f>=0
+ if(f>=0)$('image').src=assets[events[f].frame]
+ words('label',f>=0?events[f].label:'No acquisition yet')
+ words('frameID',f>=0?'Action '+number(events[f].n):'')
+ words('status',d.detector+'   ·   '+(d.imaging==='Diffraction'?'Camera length '+d.cl+' mm':d.mag?(d.mag/1000)+' kx':'Startup'))
+ words('mode',d.imaging)
+ words('stage',d.title);words('no','STAGE '+d.step+' / 9')
+ words('action',d.action);words('why',d.why);words('readout',d.extra||'Recorded at +'+d.elapsed.toFixed(1)+' s')
+ words('count','Action '+number(index+1)+' / '+events.length)
+ $('seek').value=index;$('prev').disabled=index===0;$('next').disabled=index===end
+ stages.forEach((el,j)=>el.className=j<d.step-1?'past':j===d.step-1?'active':'')
+ historyLog();time()
+}
+function toggle(){
+ if(index===end)return move(0,true)
+ playing=!playing;last=performance.now();time()
+}
+function inspect(src){
+ if(!src)return
+ playing=false;time();$('detail').src=src;$('zoom').showModal()
+}
+for(const id of ['twin','image']){
+ $(id).onclick=()=>inspect($(id).src)
+ $(id).onkeydown=e=>{if(e.key==='Enter')inspect($(id).src)}
+}
+$('close').onclick=()=>$('zoom').close()
+$('panel').onclick=()=>inspect(assets['panel'])
+$('logs').ontoggle=historyLog
+$('seek').max=end;$('seek').oninput=e=>move(+e.target.value)
+$('play').onclick=toggle;$('next').onclick=()=>move(index+1);$('prev').onclick=()=>move(index-1)
+$('restart').onclick=()=>move(0,true)
+$('final').onclick=()=>move(events.findIndex(d=>d.step===8&&d.action.includes('Save the unmodified')))
+document.addEventListener('keydown',e=>{
+ if($('zoom').open||e.ctrlKey||e.metaKey||e.altKey)return
+ if(['Space','ArrowRight','ArrowLeft'].includes(e.code)){
+   e.preventDefault()
+   if(e.code==='Space'){if(!e.repeat)toggle()}
+   else move(index+(e.code==='ArrowRight'?1:-1))
+ }
+})
+function tick(t){
+ if(playing&&!document.hidden){
+   remaining-=Math.max(0,t-last)
+   if(remaining<=0)move(index+1,true)
+   else time()
+ }
+ last=t;requestAnimationFrame(tick)
+}
+document.addEventListener('visibilitychange',()=>{last=performance.now()})
+move(0,true);requestAnimationFrame(tick)
+</script></html>

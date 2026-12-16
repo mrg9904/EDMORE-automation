@@ -4,6 +4,8 @@
 
 ## 1. Estimate the eucentric height
 
+Before the first tilt pair, [probe_lock.py](probe_lock.py) uses Flucam to estimate illumination tilt and projector offset at multiple camera lengths. A second set of measurements verifies the correction. The solution holds that beam tilt in both imaging and diffraction.
+
 At 46,000×, register pairs of equal-scale images and project their displacement onto the calibrated tilt direction. For an alpha-only measurement, the signed estimate is
 
 ```text
@@ -19,15 +21,17 @@ Eucentricity controls how far the particle moves when the stage tilts. The final
 
 [particle_search.py](particle_search.py), [targets.py](targets.py), [shapes.py](shapes.py) and [filaments.py](filaments.py) detect and rank targets using local contrast, surrounding support, outlines and morphology. Compact particles, triangular prisms, needles and nanotubes have different localization cues. A reference patch and a position relative to the field centre are saved for later registration. If the first survey produces no measurable diffraction, the controller can try another field once.
 
-## 3. Calibrate the illumination and diffraction geometry
+## 3. Centre the apertures and verify the probe
 
-[nanobeam.py](nanobeam.py) condenses the illumination while the fluorescent screen is inserted. The controller fits the illumination footprint at increasing magnifications and corrects its displacement and astigmatism. [rocking.py](rocking.py) measures the transmitted disc at several camera lengths to separate projector offset from residual beam tilt.
+[illumination.py](illumination.py) centres the 150 µm C2 aperture after the height adjustment and the 50 µm aperture when first condensing the beam. For each hole the controller holds beam shift fixed and measures the movement of the fitted Flucam disc centre between two condenser intensities. It uses the measured response of the Titan 3217 to move the aperture, then verifies the result with a new pair. If needed it estimates the two-axis response with small test moves. The target is 1.5 nm of residual beam motion. A residual above 3 nm after the last attempt causes a rollback of the aperture position and stops the run. These tolerances refer to simulated beam motion at the specimen plane.
 
-[diffraction_alignment.py](diffraction_alignment.py) applies the optical correction, recentres the beam after pivot walk, compensates the projector shift and checks both residuals. When verification fails, the earlier usable settings and measured offsets are retained. The alignment target remains the **optical axis**.
+[nanobeam.py](nanobeam.py) refines the probe position and ellipticity. The controller keeps the measured condenser stigmation across mode changes, checks the position of each selected aperture and restores the appropriate broad-beam or probe shift. It registers a fresh BM-Ceta image against the original survey and checks the probe footprint and diffraction origin on Flucam. The projector correction requires a compensating beam shift to illuminate the same area. The alignment target remains the **optical axis**.
 
 ## 4. Index a sparse tilt series
 
 The stage is tilted mechanically. Flucam records nano-beam patterns with the screen inserted. [diffraction_peaks.py](diffraction_peaks.py) removes the radial background and localizes peaks at subpixel precision. The controller stores the observed angles for each exposure.
+
+After several empty patterns the controller can revisit an orientation with strong reflections. If the signal is still missing, it registers the original field again and repositions the probe. When a reference pattern exists, matching reflections must return before the survey can restart. This recovery is triggered by signal loss. The solver does not verify particle identity at every intermediate stage move.
 
 - **Initial survey.** Four separated views sample the angular range. The survey radii are 106 or 164.3 mrad depending on the specimen group. These are radii in the two-axis stage command plane.
 - **MgO candidate.** [mgo_templates.py](mgo_templates.py) and [zones_refine.py](zones_refine.py) test square reciprocal-lattice projections and use near-axis reflections for refinement. A failed consistency check lets the general search continue.

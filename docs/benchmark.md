@@ -2,7 +2,7 @@
 
 The controller averaged **91.25/100** across 128 local evaluations on the Titan 300 (3217) digital twin. All 128 returned an image and received a nonzero score. The evaluator reported zero BM-Ceta overexposure flags and zero damage-risk flags. These observations apply to this run series only.
 
-[Download the per-run CSV](benchmark.csv) · [Read the algorithm](../ZONES.md) · [Run the controller](../README.md#run-locally)
+[Download the per-run CSV](benchmark.csv) · [Read the benchmarked algorithm](https://github.com/mrg9904/EDMORE-automation/blob/81fb07a08a7666f1e852e52fb63164cc73251fcd/ZONES.md) · [Run release01](https://github.com/mrg9904/EDMORE-automation/blob/81fb07a08a7666f1e852e52fb63164cc73251fcd/README.md#run-locally)
 
 ## Results by specimen
 
@@ -45,7 +45,7 @@ The original primary benchmark used 16 starting seeds. In each block the harness
 68620  79360  82640  83510  83760  87970  91420  94450
 ```
 
-To repeat a block, start a fresh Twin and use the [all-specimen command](../README.md#3-evaluate-from-terminal-b) with the desired base seed and a new output directory. A single-specimen run can have different stage history. Randomized starts can select the same physical particle more than once. The 128 runs represent 128 starting conditions, with 85 distinct specimen/particle identifiers in the check frames. Performance on a new population may differ.
+To repeat a block, use the [release01 revision](https://github.com/mrg9904/EDMORE-automation/tree/81fb07a08a7666f1e852e52fb63164cc73251fcd), start a fresh Twin and use the [all-specimen command](../README.md#3-evaluate-from-terminal-b) with the desired base seed and a new output directory. A single-specimen run can have different stage history. Randomized starts can select the same physical particle more than once. The 128 runs represent 128 starting conditions, with 85 distinct specimen/particle identifiers in the check frames. Performance on a new population may differ.
 
 In separate local checks, 16 serial runs averaged 86.18 with one zero score, and 96 runs with additional grid translations averaged 88.69 with two zero scores. Those checks used different conditions and are excluded from the primary mean and CSV.
 
@@ -53,7 +53,7 @@ In separate local checks, 16 serial runs averaged 86.18 with one zero score, and
 
 - Windows x64, CPython 3.11.9, Titan 300 (3217) at 300 kV. [Tested Python packages](../requirements.txt) and the AutoScript client wheels supplied by EDMORE.
 - [EDMORE snapshot](https://github.com/ben-mengz/EDMORE/tree/82263a15a1d7be477c970e7fa24680b154ec2aea). The local challenge installation started from [7043f1d](https://github.com/christophys/MLM3_Challenges/tree/7043f1dde98d5efa0c4d75bc4a541c51acc56750) and incorporated the upstream scoring update [61944f0](https://github.com/christophys/MLM3_Challenges/commit/61944f05ee840f854a03db4bc7a3e970e3019c5f). The [scorer](https://github.com/christophys/MLM3_Challenges/blob/61944f05ee840f854a03db4bc7a3e970e3019c5f/mlm3/zone_axis.py) matches Git blob `2988df2dcd3cf8014b8242b23bdedc4ff5ba5e5a`. The setup guide uses the updated upstream commit directly.
-- [SOURCES.sha256](../SOURCES.sha256) lists the 18 controller files used by the primary benchmark. Each file was checked against the archived run manifest. Tests and documentation are outside the controller.
+- [The release01 manifest](https://github.com/mrg9904/EDMORE-automation/blob/81fb07a08a7666f1e852e52fb63164cc73251fcd/SOURCES.sha256) lists the 18 controller files used by the primary benchmark. Each file was checked against the archived run manifest. Tests and documentation are outside the controller.
 
 ### Independent packaging check
 
