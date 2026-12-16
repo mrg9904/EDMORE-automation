@@ -1,0 +1,13 @@
+# Tested with CPython 3.11 on Windows x64. Install the EDMORE wheels alongside this file.
+numpy==2.4.6
+scipy==1.17.1
+opencv-python==5.1.0.95
+pillow==13.0.0
+# TEM Twin, local challenge runner and offline tests
+matplotlib==3.11.2
+scikit-image==0.26.0
+PyYAML==6.0.4
+websockets==17.4
+playwright==1.66.0
+psutil==7.2.2
+pytest==9.2.0

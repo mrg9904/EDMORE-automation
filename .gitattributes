@@ -1,0 +1,5 @@
+* text=auto eol=lf
+# Preserve the exact controller bytes recorded in SOURCES.sha256 on all platforms.
+/*.py -text
+*.png binary
+*.jpg binary
