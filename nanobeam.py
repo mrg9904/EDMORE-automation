@@ -17,11 +17,11 @@ def flu(m, t=.05, n=256):
     f = m.acquisition.acquire_camera_image(CameraType.FLUCAM,n,float(t))
     return f.data.astype('float32'), f.metadata.binary_result.pixel_size.x*1e9
 
-def ellipse(image, px):
+def ellipse(image, px, *, level=.46):
     peak = float(np.max(image))
     if peak < 25:
         raise ValueError(f'Beam outside screen ({peak})')
-    mask = np.uint8(image > peak*0.46)
+    mask = np.uint8(image > peak*level)
     contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_NONE)
     contour=max(contours,key=cv2.contourArea)
     if len(contour)<5:

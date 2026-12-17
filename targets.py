@@ -710,6 +710,26 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
                 field=dict(alt,raw_score=score)
                 new=np.array(field['centre_nm'])
                 score=field['score']
+        # A large tilt can change the initial template's contrast. The
+        # immediately preceding probe check at the same pose is a second
+        # reference. Require agreement of the patch and reciprocal field.
+        arrival=None
+        if timed and new is None and result.get('arrival_check'):
+            index=result['arrival_check']
+            folder=out/'probe'
+            frame=folder/f'field-{index}.npy'
+            last=np.load(frame)
+            if last.shape==view.shape:
+                anchor=untilt_field(last,start,angle,shear=True)
+                pos=offset+np.asarray(result['recovered_offset_nm'])
+                alt=field_registration(anchor,view,px,angle,pos,pos)
+                patch,conf=register_final(anchor,view,px,angle,pos)
+                if (alt and alt['score']>=.25 and patch is not None and conf>=.25
+                        and np.linalg.norm(patch-alt['centre_nm'])<=max(2.,2*px)
+                        and np.linalg.norm(patch-pos)<12.):
+                    new=patch
+                    score=min(conf,alt['score'])
+                    arrival=dict(check=index,field=alt,patch_score=conf)
         valid=new is not None and np.linalg.norm(new-expected)<RELOCK_LIMIT_NM
         elapsed=time.monotonic()-reference_time if reference_time is not None else 0.
         lead=np.zeros(2)
@@ -734,6 +754,8 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
             result['relock']['local_fit']=local
         if field is not None:
             result['relock']['field_fit']=field
+        if arrival is not None:
+            result['relock']['arrival_fit']=arrival
         if outline is not None:
             result['relock']['outline']=outline
         if overview is not None:
@@ -776,7 +798,15 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
     finally:
         if not shared_optics:
             m.optics.deflectors.beam_tilt=point([0,0])
-        m.optics.focusing.tem.defocus=0.
+        # Approach the measured setpoint from survey underfocus, exactly
+        # like the zero setting used for the Flucam pair. Avoid a reversal.
+        if result.get('screen_focus',{}).get('accepted'):
+            target=result['focus_setpoint_nm']
+            if df>=target:
+                m.optics.focusing.tem.defocus=(target-200.)*1e-9
+            m.optics.focusing.tem.defocus=target*1e-9
+        else:
+            m.optics.focusing.tem.defocus=0.
         if not hold_tilt:
             travel(np.zeros(2),goal)
 

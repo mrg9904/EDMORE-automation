@@ -12,6 +12,7 @@ try:
     from rocking import tilt, calibrate, series, NoDiffraction
     from orientation import peaks, project, reflections, intersections, index, index_mixture, follow_beam
     from eucentric import adjust
+    from screen_focus import autofocus, focus_target
     from diffraction_alignment import align_diffraction
     from lens_drift import magnification_walk, update_position
     from probe_lock import ProbeLock, prealign, fresh_screen
@@ -89,9 +90,12 @@ def orient(m,out,sample,df,size,limit=None,short_method=None,correct_optics=Fals
         goal=follow_beam(pole,residual)
     observe("indexed", mat=mat, uvw=uvw, used=len(chosen), goal=goal, pole=pole, residual=residual,
             short=method!='rocking',method=method,optical=optical)
-    for step in np.linspace(last,goal,int(np.linalg.norm(goal-last)/.03)+2)[1:-1]:
-        tilt(m,step)
-    final=tilt(m,goal,True)
+    if method=='tracked_alpha':
+        final=lock.angle()
+    else:
+        for step in np.linspace(last,goal,int(np.linalg.norm(goal-last)/.03)+2)[1:-1]:
+            tilt(m,step)
+        final=tilt(m,goal,True)
     if correct_optics and np.linalg.norm(final-goal)>.0002:
         raise ValueError('Final stage readback outside tolerance')
     observe("tilted", actual=final)
@@ -100,6 +104,9 @@ def orient(m,out,sample,df,size,limit=None,short_method=None,correct_optics=Fals
     if lock is not None and lock.recovered is not None:
         measured,delta=lock.recovered
         recovery=dict(recovered_offset_nm=delta,recovery_age_s=time.monotonic()-measured)
+        if method=='tracked_alpha':
+            recovery['focus_correction_nm']=lock.focus_correction_nm
+            recovery['arrival_check']=len(lock.history)
     # A verified illumination axis applies to both projector modes. Keep its
     # actual readback through the final exposure, including the measured residual.
     imaging_tilt=(early['setting'] if early is not None and optical else
@@ -204,7 +211,7 @@ def next_field(m, reference, out, existing):
 
 def align(microscope,sample,out_dir,limit=None,check_position=False,
           final_mag=660000, image_size=1024, short_method=None,correct_optics=False,
-          hold_tilt=False,screen_height=False,follow_initial=False,adaptive=False):
+          hold_tilt=False,screen_height=False,follow_initial=False,adaptive=False,tracked=False):
     # Process CPU excludes the separate Twin. Wall times include all client
     # calls and are segmented without inserting delays or extra exposures.
     profile={}
@@ -238,7 +245,12 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
     existing={f.name for f in out.iterdir()}
     for attempt in range(2):
         observe("search")
-        if np.linalg.norm(tilt(m,[0,0],True))>.0002:
+        if tracked:
+            from eucentric import _return_alpha
+            stage=m.specimen.stage
+            for a in np.linspace(stage.position.a,0.,6)[1:]:
+                _return_alpha(stage,a)
+        elif np.linalg.norm(tilt(m,[0,0],True))>.0002:
             raise ValueError('Search tilt outside tolerance')
         df,size,reference=centre(m,sample,out)
         reference_time=time.monotonic()
@@ -250,7 +262,7 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
             if 'recovery_age_s' in result:
                 reference_time=time.monotonic()-result['recovery_age_s']
         except NoDiffraction:
-            if not adaptive or attempt:
+            if tracked or not adaptive or attempt:
                 raise
         else:
             break
@@ -264,12 +276,20 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
             mark('optics_diffraction_and_tilt')
         next_field(m,reference,out,existing)
     result['empty_surveys']=attempt
+    if tracked:
+        result['geometric_focus_nm']=result['focus_correction_nm']
+        result['screen_focus']=autofocus(m,out,result['geometric_focus_nm'])
+        result['focus_setpoint_nm']=focus_target(result['screen_focus'])
+        result['focus_correction_nm']=result['screen_focus'].get('measured_nm',result['geometric_focus_nm'])
+        mark('screen_focus')
     if check_position:
         observe("relock",hold_tilt=hold_tilt)
     corrected=relock(m,reference,df,result,out,hold_tilt=hold_tilt,
                      reference_time=reference_time,predict=adaptive,
                      shared_optics=early is not None) if check_position else None
     registered_at=time.monotonic()
+    if tracked and (corrected is None or not result['relock']['accepted']):
+        raise ValueError('Original target not verified at final angle')
     mark('registration_and_drift')
     result.update(height=height,size_nm=size)
     if adaptive:
@@ -294,7 +314,8 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
         m.optics.deflectors.image_shift=point(matrix(84.21-90)@shift)
         corrected=np.array(result['offset_nm'])
     optical_centre(m,matrix(84.21-90)@corrected)
-    m.optics.focusing.tem.defocus=-57.7e-9
+    if not result.get('screen_focus',{}).get('accepted'):
+        m.optics.focusing.tem.defocus=result.get('focus_setpoint_nm',-57.7)*1.e-9
     # A large off-axis condenser offset can leave the high-magnification
     # field dark. Broaden on the screen before the normal camera preflight.
     illumination=screen_illumination(m)

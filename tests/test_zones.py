@@ -75,6 +75,7 @@ def test_closed_loop_tracks_local_response_and_reacquires(monkeypatch):
 def test_all_samples_attempt_adaptive_indexing(monkeypatch):
     monkeypatch.setattr('zones_solution.align',lambda *args,**kwargs:kwargs['short_method'])
     from adaptive_zones import acquire_adaptive
+    from tracked_zones import acquire_tracked
     SAMPLES = (
         'Au_on_holey_carbon',
         'MgO_cubes_on_lacey',
@@ -87,7 +88,8 @@ def test_all_samples_attempt_adaptive_indexing(monkeypatch):
     )
     for sample in SAMPLES:
         policy=run(None,sample,None)
-        assert policy.func is acquire_adaptive and policy.keywords['sample']==sample
+        assert policy.func is acquire_tracked and policy.keywords['sample']==sample
+        assert run(None,sample,None,tracked=False).func is acquire_adaptive
 
 
 def test_rejects_false_balance_of_inner_shell():

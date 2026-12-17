@@ -5,9 +5,14 @@ import numpy as np
 
 STAGES = ['Load and pre-align', 'Set eucentric height', 'Find and centre Au',
           'Verify the probe on Au', 'Survey diffraction', 'Refine the zone axis',
-          'Check the target', 'Record HRTEM', 'Evaluate the result']
+          'Measure focus and check the target', 'Record HRTEM', 'Evaluate the result']
 TABS = ['Setup', 'Height', 'Search', 'Probe', 'Survey', 'Zone axis', 'Relock', 'HRTEM', 'Score']
 PROBES = {
+    'arrival': 'Check the predicted lattice after tracking to the proposed zone.',
+    'arrival_retry': 'Check the pattern again after realigning the probe.',
+    'alpha_probe': 'Measure the response of opposite reflections at fixed beta.',
+    'lattice_check': 'Verify a weaker lattice using a different alpha angle.',
+    'independent_pair': 'Check a second, non-parallel reflection at its predicted alpha angle.',
     'survey': 'Sample a distinct orientation for lattice indexing.',
     'initial': 'Check which opposite reflections are visible near the predicted axis.',
     'approach': 'Move closer to the predicted zone without a large jump.',
@@ -163,7 +168,7 @@ class Narration:
                     p=owner.position
                     say('Tilt to '+angles((p.a,p.b))+'.',
                         'Measure image motion across a known change in tilt.' if self.step==2 else
-                        'Return both axes to zero and correct any backlash.')
+                        'Return alpha to zero while holding beta fixed.')
         elif path.startswith('acquisition.acquire_camera_image'):
             self.shot_count+=1
             advanced=path.endswith('advanced')
@@ -210,7 +215,9 @@ class Narration:
             message=(f'Set camera length to {val:g} mm.','Separate beam tilt from projector offset across camera lengths.')
         elif path=='optics.focusing.tem.defocus':
             val=round(v*1e9,3)
-            why=('Target the calibrated Scherzer setting for phase contrast.' if self.step==8 else
+            why=('Approach Scherzer focus from the same side as the focus measurement.'
+                 if self.step==7 and getattr(self,'focus_ready',False) and abs(val)<2000 else
+                 'Target the calibrated Scherzer setting for phase contrast.' if self.step==8 else
                  'Reset focus before changing imaging conditions.' if abs(val)<.01 else
                  'Enhance specimen texture for tilt registration.' if self.step==2 else
                  'Match the focus of the reference image.' if self.step==7 else
@@ -287,9 +294,9 @@ class Narration:
         elif event=='pair':
             self.pair_name={'coarse':'coarse','fine':'fine','check':'repeat','verify':'verification'}[d['label']]
             say('Select the '+self.pair_name+' tilt pair.',
-                'Check the residual height along a second diagonal.' if d['label']=='verify' else
-                'Increase sensitivity using both tilt axes.' if d['label']=='fine' else
-                'Estimate height from lateral motion at a small tilt.')
+                'Reverse alpha to verify height at fixed beta.' if d['label']=='verify' else
+                'Increase sensitivity with a wider alpha range.' if d['label']=='fine' else
+                'Estimate height from a small alpha tilt with beta fixed.')
         elif event=='preflight':
             self.checks+=1
             info=d['info']
@@ -371,8 +378,12 @@ class Narration:
         elif event=='target_check':
             self.checking_target=True
             say('Reopen the original survey field at fixed tilt.',
-                'Check the same particle after probe setup.' if d['reason']=='before_survey' else
-                'Locate the original particle after losing diffraction signal.')
+                {'before_survey':'Check the same particle after probe setup.',
+                 'alpha_interval':'Measure drift during the alpha sweep.',
+                 'beta_arrival':'Verify the original particle after the beta move.',
+                 'weak_arrival':'Check the target before repeating a weak pattern.',
+                 'final_identity':'Confirm the particle before high-resolution imaging.'}.get(
+                     d['reason'],'Locate the original particle after losing diffraction signal.'))
         elif event=='target_found':
             say('Register a fresh BM-Ceta image against the survey.',
                 'Measure the displacement of the original particle.',d['image'],'BM-Ceta | target check',
@@ -405,8 +416,29 @@ class Narration:
                 'Exclude measurements made while the beam was missing the target.')
         elif event=='zones_start':
             phase(5)
-            say('Select four initial stage orientations.',
-                'Sample different Bragg conditions before requesting more views.')
+            say('Start with nine alpha views at fixed beta.',
+                'Test the orientation fit before requesting more views.')
+        elif event=='tracking':
+            r=d['record']
+            if r['event']=='image':
+                say('Acquire a wide-field BM-Ceta image.',
+                    'Measure particle motion against the original field for this beta sweep.',
+                    self.shot,'BM-Ceta | beta tracking',extra=angles(np.deg2rad(r['ab_deg'])))
+                self.shot=None
+            elif r['event']=='xy':
+                say('Move stage XY by '+vec(r['readback_nm'])+' nm (readback).',
+                    'Compensate the measured displacement, then check the field again.')
+            elif r['event']=='predict_xy':
+                say(f"Advance X by {r['readback_nm']:+.1f} nm (readback).",
+                    'Use the previous beta steps to predict the walk, then verify it in the wide field.')
+            elif r['event']=='centred':
+                say(f"Verify centring after a {r['step_deg']:+.3f} deg beta step.",
+                    'Choose the next step from the measured motion.',
+                    extra=f"Estimated beta height {r['beta_height_nm']/1000:+.2f} um | residual "+
+                          vec(r['residual_nm'])+' nm')
+            elif r['event']=='rollback':
+                say('Return to the previous beta angle.',
+                    'Recheck the original field before trying a smaller step.',extra=r['reason'])
         elif event=='zones_frame':
             self.finish_tilt()
             k=d['kind']
@@ -433,6 +465,20 @@ class Narration:
             self.finish_tilt()
             say('Confirm the final stage readback.',
                 'Check both axes for backlash before switching to imaging.',extra=angles(d['actual']))
+        elif event=='focus_disc':
+            phase(7)
+            side='above' if d['sign']>0 else 'below'
+            say(f'Image the illumination disc {side} crossover on Flucam.',
+                'Compare the two disc radii to measure signed defocus.',d['image'],'Flucam | focus')
+            self.shot=None
+        elif event=='focus_fit':
+            r=d['record']
+            self.focus_ready=r['accepted']
+            if self.focus_ready:
+                say(f"Measure {r['measured_nm']:+.2f} nm of defocus at the final tilt.",
+                    'Include the residual stage height and beta-induced defocus in one correction.')
+            else:
+                say('Retain the geometric focus estimate.',r['reason'])
         elif event=='relock':
             phase(7)
             say('Hold the final tilt and restore survey imaging.',

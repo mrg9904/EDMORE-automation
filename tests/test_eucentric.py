@@ -127,3 +127,37 @@ def test_disputed_verification_repeats_both_pairs_before_moving_z(tmp_path,monke
     assert trace[3]['before']['xy_m']==trace[4]['after']['xy_m']
     assert stage.steps==pytest.approx([-15000.,-15001.,-15076.,-15076.25])
     assert (tmp_path/'verify_after.npy').exists() and (tmp_path/'verify_other_field_after.npy').exists()
+
+
+@pytest.mark.parametrize('beta', [-.06, .035])
+def test_precise_z_holds_nonzero_beta_and_uses_reverse_alpha_pair(tmp_path, monkeypatch, beta):
+    class FixedBeta(Stage):
+        def __init__(self):
+            super().__init__()
+            self.position.b = beta
+
+        def absolute_move(self, p):
+            assert p.b is None
+            super().absolute_move(p)
+            self.position.b = beta
+
+    stage = FixedBeta()
+    m = SimpleNamespace(specimen=SimpleNamespace(stage=stage),
+                        optics=SimpleNamespace(focusing=SimpleNamespace(tem=SimpleNamespace(defocus=0.))))
+    z0 = 18000.
+    # A new reference is recorded at the current Z before each pair.
+    shifts = {}
+    def acquire(m, *, series):
+        p = stage.position
+        origin = shifts.setdefault(p.z, math.sin(p.a))
+        displacement = ((p.z * 1.e9 - z0) * (math.sin(p.a) - origin) * eu.ALPHA_DIRECTION
+                        + 10000 * (math.sin(p.b) - math.sin(beta)) * np.array([0., 1.]))
+        return translate(field(), *(displacement/2.52)), 2.52, {}
+    monkeypatch.setattr(eu, 'acquire', acquire)
+    monkeypatch.setattr(eu, 'set_mag', lambda *a: None)
+    eu.adjust(m, tmp_path, precise=True, joint=True, enter_search=True)
+    pairs = json.loads((tmp_path/'height.json').read_text())
+    assert all(p[k]['beta_rad'] == beta for p in pairs for k in ('before','after'))
+    angles = [[math.degrees(p[k]['alpha_rad']) for k in ('before','after')] for p in pairs[-2:]]
+    np.testing.assert_allclose(angles, [[-5.,5.],[5.,-5.]])
+    assert abs(stage.position.z*1.e9 - z0) < 5.

@@ -181,7 +181,8 @@ def measure(before, after, px_nm, alpha0, alpha1, beta0=None, beta1=None, *, joi
     if off > 2.5 + abs(along)*0.04:
         raise RegistrationError(f"Off-axis motion ({off:.2f} px)")
     result=dict(height_nm=along*px_nm/lever, shift_px=shift.tolist(), correlation=score,
-                transverse_px=off, delta_sin=lever, constrained=constrained)
+                transverse_px=off, delta_sin=lever, constrained=constrained,
+                height_weight=_height_weight(corr[y-1:y+2,x-1:x+2],px_nm*ALPHA_DIRECTION/lever))
     if joint:
         competitors=corr.copy()
         competitors[max(0,y-10):y+11,max(0,x-10):x+11]=0
@@ -236,12 +237,14 @@ def screen_height_frame(m):
     return frame,px,dict(detector='Flucam',screen_s=seconds,current_A=current)
 
 
-def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_search=False):
-    """Correct Z before target selection. Verify with a fresh pair at fixed Z."""
+def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_search=False,
+           alpha_only=True):
+    """Set the alpha eucentric height. The crossed-axis path is for baseline comparisons."""
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
     stage = m.specimen.stage
     initial = stage.position
+    fixed_beta = initial.b if precise and alpha_only else None
     set_mag(m, 46000)
     m.optics.spot_size_index = 1
     m.optics.intensity = 0.62
@@ -269,6 +272,8 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_sea
             m.optics.intensity=.70
             image, px, camera = take(m)
         pos = stage.position
+        if fixed_beta is not None and abs(pos.b - fixed_beta) > 1.e-6:
+            raise RuntimeError("Beta changed during alpha height measurement")
         observe("height_frame", label=label, image=image, position=pos,
                 detector=camera.get('detector','BM-Ceta'),camera=camera)
         np.save(out / (label+".npy"), image)
@@ -280,11 +285,16 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_sea
     def tilt_pair(label, angle):
         nonlocal use_screen
         start = stage.position.a
-        diagonal = precise and label in ('fine','verify')
+        wide = precise and label in ('fine','verify')
+        diagonal = wide and not alpha_only
         if diagonal:
             from rocking import tilt
             sign = 1 if label == 'fine' else -1
             tilt(m, [-angle, -sign*angle], True)
+        elif wide:
+            # -5 to +5 degrees for the fine pair, then reverse for verification.
+            start = -angle
+            _return_alpha(stage, start)
         tries = (5 if precise else 2) + int(use_screen)
         for attempt in range(tries):
             name = label + ("_other_field" if repeated else "") + (f"_retry{attempt}" if attempt else "")
@@ -297,7 +307,7 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_sea
                 pair['before']=first
                 if diagonal:
                     tilt(m, [angle, sign*angle], True)
-                elif label == 'verify':
+                elif wide or label == 'verify':
                     _return_alpha(stage, angle)
                 else:
                     stage.absolute_move(StagePosition(a=angle))
@@ -361,7 +371,7 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_sea
             print(f"{label}: Z error {height:+.1f} nm, correlation {pair['correlation']:.3f}", flush=True)
             if (joint and precise and label=='verify' and not repeated and
                     10.<abs(height)<=2500.):
-                # Two crossed tilt pairs should agree after the fine move.
+                # The verification pair should agree after the fine move.
                 # A long edge can give a high but ambiguous maximum. Get
                 # both pairs on a different patch before trusting this Z.
                 pair['discarded']='Inconsistent fine and verification walks'
@@ -375,7 +385,7 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_sea
             if label == 'fine':
                 fine_pair = pair
             correction = height
-            fit=joint_height(fine_pair,pair) if joint and precise and label=='verify' else None
+            fit=joint_height(fine_pair,pair) if not alpha_only and joint and precise and label=='verify' else None
             if fit is not None:
                 pair['joint']=fit
                 correction=fit['remaining_nm']
@@ -405,9 +415,9 @@ def adjust(m, out_dir, *, precise=False,screen_first=False,joint=False,enter_sea
     finally:
         try:
             if precise and complete and enter_search:
-                # The next operation drives both axes directly to zero.
+                # Let the search choose its own starting angle.
                 pass
-            elif precise:
+            elif precise and not alpha_only:
                 from rocking import tilt
                 tilt(m, [initial.a,initial.b], True)
             else:

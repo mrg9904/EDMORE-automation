@@ -3,17 +3,52 @@ import json
 import time
 import numpy as np
 
-from microscope import acquire, observe, set_mag
+from microscope import acquire, observe, set_mag, move_nm, SearchSeries
 from nanobeam import DIFF, aperture, condense, ellipse, flu, length, point, xy
 from rocking import calibrate, centre as direct_spot
 from diffraction_alignment import centre_pixels
 from illumination import calibrate_hole, survey, select_c2, change, steer
-from targets import (field_registration, local_registration, matrix,
+from targets import (field_registration, local_registration, register_final, matrix,
                      untilt_field, needle_relock, NEEDLE_MAG)
 
 
 class TargetLost(RuntimeError):
     """The original target can no longer be verified. Never index another one silently."""
+
+
+def footprint(image,px,radius):
+    """Require a valid disc even if the specimen obscures the half-height edge."""
+    def valid(c,r,ast):
+        return (np.isfinite([*c,r,*ast]).all() and abs(r-radius)<=4.
+                and np.linalg.norm(ast)<=3. and np.linalg.norm(c)+r<=.46*len(image)*px)
+    if not np.isfinite(image).all() or image.max()>=65535:
+        raise TargetLost('Invalid Flucam footprint')
+    try:
+        result=ellipse(image,px)
+        if valid(*result):
+            return (*result,'standard')
+    except ValueError:
+        pass
+    # Bragg contrast can cut a notch in the bright part of a disc. Accept
+    # only two neighbouring contours that agree on centre and width and
+    # independently pass the original radius, astigmatism and clipping gates.
+    prior=None
+    for level in (.35,.28,.21,.15,.10):
+        if image.max()*level<12.:
+            break
+        try:
+            current=ellipse(image,px,level=level)
+        except ValueError:
+            prior=None
+            continue
+        if not valid(*current):
+            prior=None
+            continue
+        if (prior is not None and np.linalg.norm(prior[0]-current[0])<.65
+                and abs(prior[1]-current[1])<.85 and np.linalg.norm(prior[2]-current[2])<.85):
+            return (*prior,'multiple_contours')
+        prior=current
+    raise TargetLost('Unreliable illumination footprint')
 
 
 def fresh_screen(m):
@@ -75,7 +110,56 @@ def prealign(m,out):
         (out/'prealignment.json').write_text(json.dumps(log,indent=2))
 
 
-def locate(reference,after,ab):
+def corroborate(anchors,view,px,angle,offset):
+    """Use independently verified views when contrast at the first tilt fades."""
+    votes=[]
+    for image,pos in anchors:
+        field=field_registration(image,view,px,angle,pos,offset)
+        if not field or field['score']<.22:
+            continue
+        patch,score=register_final(image,view,px,angle,pos)
+        centre=np.asarray(field['centre_nm'])
+        if patch is None or score<.16 or np.linalg.norm(patch-centre)>max(2.,2*px):
+            continue
+        votes.append((centre,field['score']))
+    if len(votes)<2:
+        return None
+    points=np.asarray([v[0] for v in votes])
+    if np.linalg.norm(points[:,None]-points[None,:],axis=2).max()>max(3.,2*px):
+        raise TargetLost('Previously verified fields disagree')
+    return dict(centre_nm=np.median(points,axis=0),score=min(v[1] for v in votes))
+
+
+def arrival_consensus(before,view,px,angle,offset,anchors,wide_position):
+    """Resolve a weak local match only after wide-field centring at this tilt."""
+    if wide_position is None or len(anchors)<3 or px>1.:
+        return None
+    wide=np.asarray(wide_position)
+    if wide.shape!=(2,) or not np.isfinite(wide).all() or np.linalg.norm(wide)>8.:
+        return None
+    # All four patches must independently match in both directions. A narrow
+    # crop can have competing peaks when the particle contrast changes.
+    votes=[]
+    scores=[]
+    for image,point in [(before,offset),*anchors[-3:]]:
+        pos,score=register_final(image,view,px,angle,point)
+        if pos is None or not score>=.55 or not np.linalg.norm(pos-wide)<=8.:
+            return None
+        reverse,confidence=register_final(view,image,px,angle,pos)
+        if reverse is None or not confidence>=.55 or not np.linalg.norm(reverse-point)<=1.5:
+            return None
+        votes.append(pos)
+        scores.extend([score,confidence])
+    points=np.array(votes)
+    if np.linalg.norm(points[:,None]-points[None,:],axis=2).max()>8.:
+        return None
+    centre=np.median(points,axis=0)
+    if np.linalg.norm(centre-wide)>5.:
+        return None
+    return dict(centre_nm=centre,score=min(scores))
+
+
+def locate(reference,after,ab,anchors=(),*,wide_position=None):
     before,px,offset,mag,angle=reference
     if before.shape!=after.shape or not np.isfinite(after).all() or np.median(after)<=0:
         raise TargetLost('Unusable verification image')
@@ -88,14 +172,52 @@ def locate(reference,after,ab):
     if tips is not None:
         match,method=tips,'tips'
     elif local and field:
-        error=np.linalg.norm(np.subtract(local['centre_nm'],field['centre_nm']))
-        if error>max(4.,3*px):
-            raise TargetLost('Particle and field registrations disagree')
-        match,method=local,'local+field'
+        mismatch=np.subtract(local['centre_nm'],field['centre_nm'])
+        if np.linalg.norm(mismatch)>max(4.,3*px):
+            # Particle relief can separate the central patch from the support
+            # along alpha. Require a reciprocal match and a second crop.
+            centre=np.array(local['centre_nm'])
+            reverse=local_registration(view,before,px,angle,centre,offset)
+            patch,score=register_final(before,view,px,angle,offset)
+            # A few nm of parallax along alpha can be resolved differently
+            # at different scales. Bound the uncertainty of the midpoint.
+            close=np.linalg.norm(mismatch)<=8.5
+            support=patch is not None and (np.linalg.norm(patch-centre)<=max(2.,2*px)
+                    or (close and np.linalg.norm(patch-field['centre_nm'])<=max(2.,2*px)))
+            if (abs(mismatch[0])>max(3.,3*px) or abs(mismatch[1])>3.+60.*abs(np.sin(ab[0]))
+                    or reverse is None or min(local['score'],reverse['score'])<.22
+                    or np.linalg.norm(reverse['centre_nm']-offset)>max(2.,2*px)
+                    or not support or score<.18):
+                raise TargetLost('Particle and field registrations disagree')
+            match,method=local,'reciprocal_local'
+            if close:
+                match=dict(centre_nm=centre-.5*mismatch,score=min(local['score'],field['score']))
+                method='reciprocal_midpoint'
+        else:
+            match,method=local,'local+field'
     elif local or field:
         match,method=(local,'local') if local else (field,'field')
     else:
-        raise TargetLost('Original particle could not be registered')
+        match,method=corroborate(anchors,view,px,angle,offset),'prior_fields'
+        if match is None and anchors:
+            # At the first checkpoint only one verified secondary image
+            # exists. Demand a strong reciprocal original patch as well.
+            patch,score=register_final(before,view,px,angle,offset)
+            if patch is not None and score>=.55:
+                reverse,confidence=register_final(view,before,px,angle,patch)
+                anchor,pos=anchors[-1]
+                independent=local_registration(anchor,view,px,angle,pos,patch)
+                if (reverse is not None and confidence>=.55
+                        and np.linalg.norm(reverse-offset)<=max(1.5,px)
+                        and independent and independent['score']>=.35
+                        and np.linalg.norm(patch-independent['centre_nm'])<=max(2.,2*px)):
+                    match=dict(centre_nm=patch,score=score)
+                    method='reciprocal_patch'
+        if match is None and wide_position is not None:
+            match=arrival_consensus(before,view,px,angle,offset,anchors,wide_position)
+            method='wide_consensus'
+        if match is None:
+            raise TargetLost('Original particle could not be registered')
     position=np.asarray(match['centre_nm'])
     if not np.isfinite(position).all() or np.linalg.norm(position-offset)>45.:
         raise TargetLost('Motion exceeds the registration range')
@@ -107,6 +229,8 @@ class ProbeLock:
         self.m,self.out,self.reference,self.df=m,out,reference,df
         self.optics,self.radius=optics,radius
         self.history=[]
+        self.anchors=[]
+        self.follow=False
         self.recovered=None
         self.folder=out/'probe'
         self.folder.mkdir()
@@ -130,7 +254,7 @@ class ProbeLock:
         self.verify('before_survey')
         return r
 
-    def verify(self,reason):
+    def verify(self,reason,*,wide_position=None):
         m,o=self.m,self.m.optics
         before,px,offset,mag,angle=self.reference
         ab=self.angle()
@@ -143,12 +267,38 @@ class ProbeLock:
                    focus=self.df*1e-9)
             set_mag(m,mag)
             # No reuse of a preflight after a change of illumination.
-            a,scale,info=acquire(m,len(before))
+            sequence=SearchSeries() if self.follow else None
+            a,scale,info=acquire(m,len(before),series=sequence)
             measured_at=time.monotonic()
             np.save(self.folder/f'field-{index}.npy',a)
             if not np.isclose(scale,px):
                 raise TargetLost('Verification changed the survey scale')
-            pos,method,score=locate(self.reference,a,ab)
+            if wide_position is not None:
+                if reason!='beta_arrival' or not self.follow:
+                    raise TargetLost('Unexpected wide-field confirmation')
+                record['wide_position_nm']=np.asarray(wide_position).tolist()
+            pos,method,score=locate(self.reference,a,ab,self.anchors,wide_position=wide_position)
+            # Keep the original template within its search radius even when
+            # the optics are slow and a long alpha series accumulates drift.
+            if self.follow and reason in ('alpha_interval','signal_loss') and (
+                    np.linalg.norm(pos-offset)>17. or np.linalg.norm(pos)>30.):
+                stage=m.specimen.stage
+                previous=stage.position
+                aim=offset*.4
+                step=(pos-aim)/.85
+                move_nm(m,*np.where(abs(step)>4.,step,0.))
+                current=stage.position
+                delta=1.e9*np.array([current.x-previous.x,current.y-previous.y])
+                predicted=pos-.85*delta
+                record.update(before_xy_nm=pos.tolist(),xy_readback_nm=delta.tolist())
+                a,scale,info=acquire(m,len(before),series=sequence)
+                measured_at=time.monotonic()
+                np.save(self.folder/f'field-{index}-xy.npy',a)
+                if not np.isclose(scale,px):
+                    raise TargetLost('Magnification changed after XY correction')
+                pos,method,score=locate(self.reference,a,ab,self.anchors)
+                if np.linalg.norm(pos-predicted)>max(12.,.3*np.linalg.norm(delta)):
+                    raise TargetLost('Inconsistent target after XY correction')
             record.update(method=method,score=score,position_nm=pos.tolist(),camera=info,
                           displacement_nm=(pos-offset).tolist())
             observe('target_found',image=a,position=pos,drift=pos-offset,method=method)
@@ -167,13 +317,19 @@ class ProbeLock:
             d.beam_shift=point(self.beam+target*1e-9)
             for i in range(2):
                 im,unit=flu(m,.15,512)
-                center,r,ast=ellipse(im,unit)
+                try:
+                    center,r,ast,edge=footprint(im,unit,self.radius)
+                except TargetLost:
+                    np.save(self.folder/f'footprint-{index}-{i}.npy',im)
+                    raise
+                record.setdefault('contours',[]).append(edge)
+                if edge!='standard':
+                    np.save(self.folder/f'footprint-{index}-{i}.npy',im)
                 delta=target-center
                 error=float(np.linalg.norm(delta))
+                if not np.isfinite(error):
+                    raise TargetLost('Cannot verify the illumination centre')
                 observe('footprint',image=im,error=error,radius=r)
-                if (not np.isfinite([error,r,*ast]).all() or abs(r-self.radius)>4
-                        or np.linalg.norm(ast)>3 or np.linalg.norm(center)+r>.46*512*unit):
-                    raise TargetLost('Unreliable illumination footprint')
                 if error<1.5:
                     break
                 if i==0:
@@ -205,7 +361,11 @@ class ProbeLock:
                 raise TargetLost('Diffraction origin or stage changed during verification')
             record.update(accepted=True,radius_nm=r,footprint_error_nm=error,
                           direct_change_px=float(difference))
-            if reason=='signal_loss':
+            # Never propagate an indirect match into the template bank.
+            if method not in ('prior_fields','reciprocal_patch','wide_consensus'):
+                self.anchors.append((untilt_field(a,ab,angle,shear=True),pos.copy()))
+                self.anchors=self.anchors[-5:]
+            if reason in ('signal_loss','beta_arrival','final_identity'):
                 self.recovered=(measured_at,(pos-offset).tolist())
             observe('target_verified',error=error,change=difference)
         except Exception as exc:

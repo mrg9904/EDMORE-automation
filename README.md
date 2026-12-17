@@ -1,8 +1,10 @@
 # AutoZoneAxis
 
+**AutoZoneAxis_betatilt experiment** · The controller estimates orientation at fixed beta, predicts particle motion from measured displacement and verifies each beta step in a wide field. At the final tilt a pair of Flucam images measures signed defocus independently of the height model. See [the optimization study](docs/optimized-tilt.md), [initial tracking tests](docs/tracked-tilt.md) and [fixed-beta survey](docs/alpha-survey.md).
+
 **Autonomous nanoparticle search and zone-axis alignment on the EDMORE Titan 300 digital twin.**
 
-ML in Microscopy Hackathon 3 · [Challenge 3.11](https://github.com/christophys/MLM3_Challenges/tree/61944f05ee840f854a03db4bc7a3e970e3019c5f/tem_zone_axis) · Hanyu Fu
+ML in Microscopy Hackathon 3 · [Challenge 3.11](https://github.com/christophys/MLM3_Challenges/tree/22869598d4662abd09d95ef509d1f6e68bbcf054/tem_zone_axis) · Hanyu Fu
 
 The controller finds an isolated particle, measures its orientation from nano-beam diffraction, tilts the stage to a low-index zone axis and records an HRTEM image. It uses one entry point for all eight specimens. Decisions use AutoScript readbacks, the specimen name, known lattice data and acquired images. The evaluator runs separately.
 
@@ -25,13 +27,13 @@ flowchart TD
     P["Pre-align illumination and the diffraction origin"] --> A["Measure eucentric height from paired tilt images"]
     A --> B["Centre the 150 µm C2 aperture and select a target"]
     B --> C["Centre the 50 µm aperture and verify the probe on the target"]
-    C --> D["Acquire an initial four-view Flucam survey"]
+    C --> D["Test the fit after nine fixed-beta Flucam views"]
     D --> E{"Is the orientation supported by the data?"}
-    E -->|Yes| F["Refine the zone axis and verify stage readback"]
-    E -->|More views needed| G["Extend angular coverage and retry indexing"]
-    G --> H["Check the fit or use the full rocking survey"]
+    E -->|Yes| F["Step alpha, track and recentre at each beta step, then verify diffraction"]
+    E -->|More views needed| G["Extend alpha coverage, then try a tracked beta offset if needed"]
+    G --> H["Check reciprocal geometry and reject unsupported fits"]
     H --> F
-    F --> I["Register the target at the final tilt and estimate drift"]
+    F --> I["Measure focus on Flucam, register the target and estimate drift"]
     I --> J["Check illumination and record the BM-Ceta HRTEM image"]
 ```
 
@@ -43,14 +45,14 @@ This release targets the simulated Titan 300 (3217) at 300 kV. Use a dedicated l
 
 ### 1. Prepare the workspace
 
-The following PowerShell commands use 64-bit Python 3.11, Git and three sibling checkouts. Start in their parent directory. If you already have the three checkouts, use a clean environment and check the revisions in [the benchmark notes](docs/benchmark.md#environment).
+The following PowerShell commands use 64-bit Python 3.11, Git and three sibling checkouts. Start in their parent directory.
 
 ```powershell
-git clone --branch AutoZoneAxis --single-branch https://github.com/mrg9904/EDMORE-automation.git
+git clone --branch AutoZoneAxis_betatilt --single-branch https://github.com/mrg9904/EDMORE-automation.git
 git clone https://github.com/christophys/MLM3_Challenges.git
 git clone https://github.com/ben-mengz/EDMORE.git
-git -C MLM3_Challenges checkout --detach 61944f05ee840f854a03db4bc7a3e970e3019c5f
-git -C EDMORE checkout --detach 82263a15a1d7be477c970e7fa24680b154ec2aea
+git -C MLM3_Challenges checkout --detach 22869598d4662abd09d95ef509d1f6e68bbcf054
+git -C EDMORE checkout --detach aaf8d5f9cf0cb6f18fd68546ea89dbd1fcdcf0ae
 
 py -3.11 -m venv .venv
 $python = "$PWD\.venv\Scripts\python.exe"
@@ -88,7 +90,7 @@ Set-Location .\MLM3_Challenges
 & $python -m mlm3.zone_axis $solution --port 7524 --samples MgO_small_cubes --seed 2026 --out ..\runs\practice
 ```
 
-For all eight specimens, restart the Twin for a clean initial state and run the following command from the same terminal B.
+Append `--beta-z 10` for a 10 µm beta-axis height difference. The official default is zero. For all eight specimens, restart the Twin for a clean initial state and run the following command from the same terminal B.
 
 ```powershell
 & $python -m mlm3.zone_axis $solution --port 7524 --seed 2026 --out ..\runs\all-2026
@@ -98,7 +100,7 @@ The harness reports fractions. Multiply a sample's `score` by 100 for points. **
 
 ## Entry point and artifacts
 
-Submit [`zones_solution.py`](zones_solution.py) as the entry point and keep the other 19 modules listed in [SOURCES.sha256](SOURCES.sha256) beside it. The harness calls `run(microscope, sample, out_dir)` after loading the specimen. The function returns an `images` list and orientation metadata.
+Submit [`zones_solution.py`](zones_solution.py) as the entry point and keep the other 23 modules listed in [SOURCES.sha256](SOURCES.sha256) beside it. The harness calls `run(microscope, sample, out_dir)` after loading the specimen. The function returns an `images` list and orientation metadata.
 
 | File within the sample directory | Contents |
 |---|---|
@@ -107,6 +109,8 @@ Submit [`zones_solution.py`](zones_solution.py) as the entry point and keep the 
 | `height.json` | Paired-tilt height measurements |
 | `apertures.json`, `c2-150.npy`, `c2-50.npy` | C2 drive positions, measured beam walk and raw Flucam frames |
 | `probe/checks.json` | Target registration, probe footprint and direct-spot verification |
+| `tracking/` | Wide-field tracking images, stage readbacks, registration, XY moves and beta-height estimates |
+| `focus_discs.npy`, `focus.json` | Flucam focus pair, fitted radii and acceptance decision |
 | `series/`, `zones.json` | Diffraction frames, measured angles and indexing decisions |
 | `orientation.json` | Stage target, registration and drift estimates |
 
