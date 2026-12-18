@@ -7,14 +7,14 @@ import numpy as np
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 try:
     from nanobeam import IMG,point,xy,condense,aperture,set_mag
-    from microscope import acquire, StagePosition, observe, move_nm
+    from microscope import acquire, StagePosition, blanker, observe, move_nm, preflight
     from targets import centre, optical_centre, matrix, relock
     from rocking import tilt, calibrate, series, NoDiffraction
     from orientation import peaks, project, reflections, intersections, index, index_mixture, follow_beam
     from eucentric import adjust
     from screen_focus import autofocus, focus_target
     from diffraction_alignment import align_diffraction
-    from lens_drift import magnification_walk, update_position
+    from lens_drift import magnification_walk, update_position, delayed_exposure
     from probe_lock import ProbeLock, prealign, fresh_screen
     from illumination import calibrate_hole, survey, steer
 finally:
@@ -38,7 +38,9 @@ def orient(m,out,sample,df,size,limit=None,short_method=None,correct_optics=Fals
     o=m.optics
     # Blank the column for a screen cycle before condensing. Keep the
     # fluorescent screen inserted throughout the diffraction series.
-    fresh_screen(m)
+    # Initial aperture calibration opens the beam after its first level
+    # is configured. A previously verified profile skips that calibration.
+    fresh_screen(m,hold=early is not None and 50 not in early['profiles'])
     radius=21 if sample.startswith('nanotubes') else 17 if size<20 else 23
     observe("condense", radius=radius)
     calibration={}
@@ -107,6 +109,10 @@ def orient(m,out,sample,df,size,limit=None,short_method=None,correct_optics=Fals
         if method=='tracked_alpha':
             recovery['focus_correction_nm']=lock.focus_correction_nm
             recovery['arrival_check']=len(lock.history)
+            recovery['arrival_tilt_rad']=np.radians(lock.history[-1]['tilt_deg']).tolist()
+            if lock.xy_move:
+                when,step=lock.xy_move
+                recovery['last_xy']=dict(step_nm=step,age_s=measured-when)
     # A verified illumination axis applies to both projector modes. Keep its
     # actual readback through the final exposure, including the measured residual.
     imaging_tilt=(early['setting'] if early is not None and optical else
@@ -163,6 +169,34 @@ def select_magnification(reference_mag, size, result, available):
     if not (check['score']>=.25 and delta<14 and np.linalg.norm(check['lead_nm'])<7):
         return 660000,'registration or drift margin'
     return (830000,'compact and tracked') if 830000 in available else (660000,'830 kx unavailable')
+
+
+class FinalExposure:
+    """One protected BM-Ceta acquisition after any long screen readout."""
+    def __init__(self,motion,registered_at):
+        self.motion=motion
+        self.registered_at=registered_at
+
+    def exposure(self,m,size,max_exposure):
+        start=time.monotonic()
+        info=preflight(m,size,max_exposure)
+        now=time.monotonic()
+        revised=delayed_exposure(self.motion,now-self.registered_at,now-start)
+        if revised is None:
+            return info
+        previous=np.asarray(self.motion['exposure_lead_nm'])
+        shift=revised-previous
+        optical_centre(m,matrix(84.21-90)@shift)
+        self.motion.update(initial_lead_nm=previous.tolist(),screen_elapsed_s=now-start,
+                           screen_step_nm=shift.tolist(),exposure_lead_nm=revised.tolist())
+        observe('screen_drift',seconds=now-start,shift=shift)
+        # Never use the old dose estimate at a new projector setting.
+        current=preflight(m,size,max_exposure)
+        current['prior_check']=info
+        return current
+
+    def record(self,img,info):
+        info.update(detector='BM-Ceta',peak_counts=float(np.max(img.data)))
 
 
 def screen_illumination(m):
@@ -238,7 +272,7 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
     height=adjust(m,out,precise=True,screen_first=screen_height,joint=adaptive,enter_search=True)
     mark('initialization_and_height')
     if early is not None:
-        fresh_screen(m)
+        fresh_screen(m,hold=150 not in early['profiles'])
         broad=calibrate_hole(m,out,early['profiles'],150)
         survey(m,broad)
         mark('aperture_imaging')
@@ -303,6 +337,11 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
             result['relock']['lens_nm']=walk.tolist()
     (out/'orientation.json').write_text(json.dumps(result,indent=2))
     observe("hrtem", mag=final_mag, size=image_size,lens=result.get('relock',{}).get('lens_nm'))
+    if tracked:
+        # Keep the camera protected while changing the image scale. Measure
+        # the new illumination only after the final settings are in place.
+        blanker(m).blank()
+        m.detectors.screen.insert()
     set_mag(m,final_mag)
     if early is not None:
         # The same calibrated beam tilt is already active for the held view.
@@ -316,19 +355,25 @@ def align(microscope,sample,out_dir,limit=None,check_position=False,
     optical_centre(m,matrix(84.21-90)@corrected)
     if not result.get('screen_focus',{}).get('accepted'):
         m.optics.focusing.tem.defocus=result.get('focus_setpoint_nm',-57.7)*1.e-9
+    if tracked:
+        blanker(m).unblank()
     # A large off-axis condenser offset can leave the high-magnification
     # field dark. Broaden on the screen before the normal camera preflight.
     illumination=screen_illumination(m)
     mark('imaging_setup')
     timing={}
-    a,px,info=acquire(m,image_size,max_exposure=8,timing=timing)
+    motion=result.get('relock',{}).get('motion')
+    if motion is not None:
+        # Limit a forecast to less than half the selected field.
+        motion['forecast_limit_nm']=32. if final_mag>=830000 else 40.
+    exposure=FinalExposure(motion,registered_at) if tracked and motion else None
+    a,px,info=acquire(m,image_size,max_exposure=8,timing=timing,series=exposure)
     mark('preflight_and_capture')
     info['illumination']=illumination
     if px>.2:raise ValueError('Insufficient sampling for HRTEM')
     np.save(out/'hrtem.npy',a)
     # The specimen keeps drifting during camera readout. Update image
     # shift only after saving the unmodified image. Keep both tilts fixed.
-    motion=result.get('relock',{}).get('motion')
     if adaptive and motion:
         elapsed=time.monotonic()-registered_at
         original=np.asarray(motion['exposure_lead_nm'])

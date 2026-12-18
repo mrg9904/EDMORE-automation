@@ -1,0 +1,348 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src data:">
+<title>Zone-axis alignment · AutoZoneAxis</title>
+<style>
+:root{
+  color-scheme:light dark;
+  --bg:light-dark(#f6f8fa,#0f151c); --surface:light-dark(#fff,#181f28);
+  --ink:light-dark(#132135,#f2f6fb); --soft:light-dark(#526279,#b2bfd0);
+  --line:light-dark(#dbe2ea,#344353); --rail:light-dark(#edf1f5,#2a3542);
+  --accent:light-dark(#1558ad,#8ec3ff); --pos:light-dark(#087255,#59ddb0);
+  --neg:light-dark(#b63e28,#ff9781); --tint:color-mix(in srgb,var(--accent) 8%,var(--surface));
+  font:15px/1.5 system-ui,"Segoe UI",sans-serif; background:var(--bg); color:var(--ink);
+  font-variant-numeric:tabular-nums;
+}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0}
+main{max-width:1136px;margin:0 auto;padding:clamp(14px,4vw,44px)}
+header,section,footer{margin-bottom:22px}
+h1,h2,h3,p{margin:0}
+h1{font-size:clamp(25px,4vw,37px);font-weight:650;letter-spacing:-.035em;line-height:1.15;margin-top:6px}
+h2{font-size:19px;font-weight:640;letter-spacing:-.02em}
+h3{font-size:15px;font-weight:620}
+.eyebrow{font-size:12px;letter-spacing:.13em;font-weight:650;color:var(--accent)}
+.sub,footer{font-size:13px;color:var(--soft)}
+.topline,.controls,.summary,.heading,.key{display:flex;flex-wrap:wrap;gap:12px;align-items:center}
+.topline,.heading,.summary{justify-content:space-between}
+.heading{margin-bottom:14px}
+.key{font-size:13px;color:var(--soft)}
+.controls{margin-top:22px;align-items:end;gap:16px}
+label{display:grid;gap:5px;font-size:13px;color:var(--soft);font-weight:500;flex:1 1 130px}
+label:first-child{flex:1.6 1 180px}
+select,button{font:inherit;color:var(--ink);background:var(--surface);min-width:0;max-width:100%}
+select{border:1px solid var(--line);border-radius:7px;font-size:15px;padding:8px 10px;min-height:42px}
+button{border:0;text-align:left}
+button:hover{background:var(--tint)}
+button:focus-visible,select:focus-visible{outline:3px solid var(--accent);outline-offset:2px}
+button[aria-pressed=true]{background:var(--tint);box-shadow:inset 3px 0 var(--accent)}
+.box{background:var(--surface);border:1px solid var(--line);border-radius:13px;padding:clamp(12px,2.5vw,22px)}
+.summary{margin-bottom:27px;gap:14px}
+.summary p{font-size:13px;color:var(--soft)}
+.result{display:flex;align-items:baseline;gap:12px;flex-wrap:wrap}
+.result b{font-size:32px;font-weight:625;letter-spacing:-.035em;line-height:1.3}
+.result span{font-size:19px;font-weight:600}
+.positive{color:var(--pos)}.negative{color:var(--neg)}
+.scoregrid{display:grid;grid-template-columns:145px minmax(100px,1fr) 72px 76px 74px 76px;gap:13px;
+  align-items:center;padding:0 12px;width:100%;font-size:14px;min-height:44px;text-align:right}
+.scoregrid>:first-child{text-align:left}
+.scoregrid.hdr{color:var(--soft);font-size:12px;min-height:30px}
+.scoregrid.total{font-weight:650;border-top:1px solid var(--line);margin-top:6px;padding-top:7px}
+.scoregrid button{width:100%}
+button.scoregrid{border-radius:4px}
+.name{font-weight:530}
+.scale{display:flex;justify-content:space-between;font-size:11px;gap:2px}
+.plot{position:relative;height:3px;background:var(--rail);border-radius:2px}
+.link{position:absolute;height:3px;background:var(--soft)}
+.dot{display:inline-block;vertical-align:middle;width:10px;height:10px;border-radius:50%;background:var(--accent)}
+.plot .dot{position:absolute;transform:translate(-50%,-50%);top:50%}
+.dot.open{background:var(--surface);width:12px;height:12px;box-shadow:0 0 0 2px var(--soft) inset}
+.key .dot{margin-right:3px}
+#overview.unpaired .paired{display:none}
+#overview.unpaired .scoregrid{grid-template-columns:145px minmax(100px,1fr) 76px 76px}
+#overview .sub{margin-top:14px}
+.inspect{display:grid;grid-template-columns:minmax(0,.94fr) minmax(0,1.06fr);gap:24px;align-items:start}
+.inspect>div{min-width:0}
+.row{width:100%;display:grid;align-items:center;gap:7px;grid-template-columns:1.18fr .82fr .82fr .82fr .85fr;
+  padding:9px 9px;text-align:right;font-size:13px;border-radius:4px;font-weight:460}
+.unpaired .row{grid-template-columns:1.1fr 1fr 1fr}
+.unpaired .paired{display:none}
+.row>:first-child{text-align:left}
+.row.hdr{font-size:12px;color:var(--soft);font-weight:500}
+.inspection{border-left:1px solid var(--line);padding-left:22px}
+table{width:100%;border-collapse:collapse;font-size:13px}
+td,th{text-align:right;padding:7px 3px;border-bottom:1px solid var(--line);font-weight:450}
+td:first-child,th:first-child{text-align:left;color:var(--soft)}
+thead th{font-weight:630}
+.error{font-size:13px;margin-top:8px;color:var(--neg);overflow-wrap:anywhere}
+#caption{font-size:13px;margin:12px 0;color:var(--soft)}
+footer p{max-width:95ch;margin:6px 0}
+@media(max-width:840px){
+  .scoregrid{grid-template-columns:119px minmax(60px,1fr) 58px 60px 57px 60px;gap:8px;padding:0 7px;font-size:13px}
+  .inspect{grid-template-columns:1fr}
+  .inspection{grid-row:1;border-left:none;padding-left:0}
+}
+@media(max-width:630px){
+  .scoregrid,#overview.unpaired .scoregrid{grid-template-columns:minmax(82px,1.4fr) 1fr 1fr .9fr;gap:6px}
+  #overview.unpaired .scoregrid{grid-template-columns:minmax(85px,1.5fr) 1fr 1fr}
+  .plot,.scale,.scoregrid:not(.unpaired) .count{display:none}
+  #overview.unpaired .scoregrid .count{display:block}
+  .scoregrid,.row{font-size:12px;min-height:44px}
+  .scoregrid.hdr,.row.hdr{font-size:11px}
+  .row{padding:5px;gap:4px}
+  .summary{gap:10px} .result b{font-size:27px}
+  td,th{font-size:12px} .key{font-size:12px}
+  select{font-size:16px}
+}
+@media(pointer:coarse){button,select{min-height:44px}}
+</style>
+</head>
+<body>
+<main id="zone-comparison">
+<header>
+  <div class="topline"><p class="eyebrow">AUTOZONEAXIS · TITAN 3217</p><span class="sub">MLM3 / TEM 3.11</span></div>
+  <h1>Zone-axis alignment</h1>
+  <div class="controls">
+    <label>Experiment<select id="panel" aria-label="Experiment"></select></label>
+    <label>β height difference<select id="height" aria-label="Beta height difference"></select></label>
+    <label>Base seed<select id="seed" aria-label="Base seed"></select></label>
+  </div>
+</header>
+<section id="overview" class="box">
+  <div class="summary" aria-live="polite">
+    <div><p id="overallLabel">Mean score</p><div class="result"><b id="score"></b><span id="gain"></span></div><p id="interval"></p></div>
+    <div><p id="completed"></p><p id="safety"></p><p id="matched"></p></div>
+  </div>
+  <div class="heading"><h2>Score by specimen</h2><div class="key">
+    <span class="paired"><i class="dot open"></i> <span id="earlier"></span></span><span><i class="dot"></i> <span id="later"></span></span>
+  </div></div>
+  <div class="scoregrid hdr"><span>Specimen</span><div class="scale"><span>0</span><span>25</span><span>50</span><span>75</span><span>100</span></div>
+    <span class="paired">Base</span><span>New</span><span class="paired">Δ pts</span><span class="count">Positive</span></div>
+  <div id="scores"></div>
+  <p class="sub">Mean scores include every zero. Select a specimen to inspect individual starts.</p>
+</section>
+<section class="box" id="trial">
+  <div class="heading"><h2 id="sample"></h2><span id="target" class="sub"></span></div>
+  <div class="inspect">
+    <div>
+      <h3>Individual starts</h3>
+      <div class="row hdr"><span>Seed</span><span>β µm</span><span class="paired">Base</span><span>New</span><span class="paired">Δ pts</span></div>
+      <div id="starts"></div>
+    </div>
+    <div class="inspection" aria-live="polite">
+      <h3 id="run"></h3>
+      <p id="caption"></p>
+      <table>
+        <thead><tr><th scope="col">Measurement</th><th class="paired" scope="col">Base</th><th scope="col">New</th></tr></thead>
+        <tbody id="stats"></tbody>
+      </table>
+      <div id="issues"></div>
+    </div>
+  </div>
+</section>
+<footer>
+  <p>Matched starts use identical input seeds and offsets. Different image noise or drift can lead to a different particle. Identity compares the nearest crystal coordinates after the run.</p>
+  <p>Saved offset describes the recorded frame. Final offset comes from the evaluator’s later check. Both are percentages of field width. Total time includes high-resolution image formation.</p>
+  <p>Axis distance gap compares two angles measured from the survey start. It subtracts the distance to the nearest reachable axis in the evaluator’s basis from the distance to the chosen axis. The angle at arrival determines the alignment score.</p>
+  <p>The published baseline is fb81bf5b. The primary and atomic comparisons use v67. The two v68 comparisons use different starts. The v70 panels show fresh starts only, with one base seed per height and imaging mode. Selected repeats are excluded.</p>
+  <p>The 95% intervals resample paired base seeds within each height, keeping all eight specimens together. Each stress height and each original atomic height has one base seed. The atomic replication adds three per height.</p>
+</footer>
+</main>
+<script type="application/json" id="analysis">{{analysis_json}}</script>
+<script>
+(() => {
+  "use strict";
+  const byId = id => document.getElementById(id);
+  const source = JSON.parse(byId("analysis").textContent);
+  const rows = source.rows.map(arr => Object.fromEntries(source.fields.map((key,i) => [key,arr[i]])));
+  const names = ["Gold", "MgO cubes", "Small MgO", "Iron oxide", "Nanotubes", "ZnO needles", "Ag prisms", "Mixed powder"];
+  const labels = {matched:"Primary · v67 · meso",current:"Paired · v70 · meso",
+                  new:"Current · v70 · meso",new_auto:"Current · v70 · auto",
+                  direct:"Follow-up · v68 · meso",fresh:"v67 to v68 · meso",
+                  offset:"β height stress · v67",detail:"Atomic imaging · v67",replication:"Atomic repeat · v67"};
+  const versions = {baseline:"fb81bf5b",candidate:"v67",guarded:"v68",experimental:"v70"};
+  const panel=byId("panel"), height=byId("height"), seed=byId("seed");
+  let active=0, current=null, selection=[], paired=true;
+  const txt = (id,value) => { byId(id).textContent=value; };
+  const span = (text,cls="") => {
+    const s=document.createElement("span");
+    s.textContent=text; s.className=cls;
+    return s;
+  };
+  const missing = x => x==="" || x==null || !Number.isFinite(+x);
+  const fmt = (x,d=2) => missing(x) ? "—" : (+x).toFixed(d);
+  const signed = (x,d=2) => (+x>0 ? "+" : "")+fmt(x,d);
+  const color = x => x<-.005?"negative":x>.005?"positive":"";
+  const sum = (list,key) => list.reduce((acc,r)=>acc+Number(r[key]),0);
+  const mean = list => list.length ? sum(list,"score_100")/list.length : null;
+  const nGood = list => list.filter(r=>+r.score_100>0).length;
+  function options(input, pairs, previous){
+    input.replaceChildren(...pairs.map(([value,label])=>new Option(label,value)));
+    if(pairs.some(([key])=>key===previous)) input.value=previous;
+  }
+  const unique = (data,key) => Array.from(new Set(data.map(r=>+r[key]))).sort((a,b)=>a-b);
+  function filtered(){
+    return rows.filter(r=>r.cohort===panel.value && (height.value==="all"||+r.beta_z_um===+height.value));
+  }
+  function changeHeight(){
+    options(seed,[["all","All starts"], ...unique(filtered(),"base_seed").map(v=>[String(v),String(v)])],"all");
+    changeSeed();
+  }
+  function changePanel(){
+    const data=rows.filter(r=>r.cohort===panel.value);
+    const [a,b]=source.versions[panel.value];
+    txt("earlier",versions[a]||"");
+    txt("later",versions[b]);
+    options(height,[["all","All heights"],...unique(data,"beta_z_um").map(v=>[String(v),signed(v,Number.isInteger(v)?0:1)+" µm"])],"all");
+    changeHeight();
+  }
+  function arrange(data){
+    const dict=new Map();
+    for(const r of data){
+      const k=[r.sample_id,r.seed,r.beta_z_um].join("/");
+      if(!dict.has(k))dict.set(k,{key:k});
+      const right=source.versions[panel.value][1];
+      dict.get(k)[r.controller===right?"candidate":"baseline"]=r;
+    }
+    return Array.from(dict.values());
+  }
+  function changeSeed(){
+    selection=arrange(filtered().filter(r=>seed.value==="all"||String(r.base_seed)===seed.value));
+    paired=Boolean(source.versions[panel.value][0]);
+    for(const id of ["overview","trial"]) byId(id).classList.toggle("unpaired",!paired);
+    const next=selection.map(x=>x.candidate);
+    const base=selection.map(x=>x.baseline).filter(Boolean);
+    const gain=mean(next)-mean(base);
+    txt("overallLabel",paired ? "Mean score · "+next.length+" paired starts" : "Mean score · "+next.length+" starts");
+    txt("score",(paired ? fmt(mean(base))+" → " : "")+fmt(mean(next)));
+    txt("gain",paired?signed(gain)+" pts":"/ 100");
+    byId("gain").className=paired?color(gain):"";
+    const ci=source.intervals[panel.value+"/"+height.value];
+    txt("interval",seed.value==="all" && ci ? "95% paired interval   "+signed(ci[0])+" to "+signed(ci[1])+" pts" :
+       (paired?(unique(next,"base_seed").length>1?"Descriptive comparison":"Individual seed comparison"):"Candidate only"));
+    txt("completed","Positive scores   "+(paired?nGood(base)+" → ":"")+nGood(next)+" / "+next.length);
+    txt("safety",versions[next[0].controller]+" BM-Ceta   "+sum(next,"over")+" overexposed · "+sum(next,"damage")+" at risk");
+    const same=selection.filter(x=>x.baseline && x.baseline.initial_target && x.baseline.initial_target===x.candidate.initial_target);
+    txt("matched",paired ? "Same initial target   "+same.length+" / "+next.length :
+        "β steps observed   "+sum(next,"observed_steps"));
+    if(!next.some(r=>+r.sample_id===active))active=+next[0].sample_id;
+    current=null;
+    drawScores();
+    chooseSample(active);
+  }
+  function dot(v,open){
+    const el=span("",open?"dot open":"dot");
+    el.style.left=v+"%";
+    return el;
+  }
+  function scoreRow(list,id){
+    const total=id===null;
+    const name=total?"All specimens":names[id];
+    const next=list.map(x=>x.candidate);
+    const a=paired?mean(list.map(x=>x.baseline)):null;
+    const b=mean(next);
+    const plot=span("","plot");
+    plot.setAttribute("aria-hidden","true");
+    if(paired){
+      const connector=span("","link");
+      connector.style.left=Math.min(a,b)+"%";
+      connector.style.width=Math.abs(a-b)+"%";
+      plot.append(connector,dot(a,true));
+    }
+    plot.append(dot(b,false));
+    const el=document.createElement(total?"div":"button");
+    el.className=total?"scoregrid total":"scoregrid";
+    if(!total){
+      el.type="button";el.dataset.id=id;
+      el.setAttribute("aria-label",name+(paired?", baseline "+fmt(a):"")+", candidate "+fmt(b)+", "+nGood(next)+" positive out of "+next.length);
+      el.addEventListener("click",()=>{current=null;chooseSample(id);});
+    }
+    el.append(span(name,"name"),plot,span(fmt(a),"paired"),span(fmt(b)),span(signed(b-a),"paired "+color(b-a)),span(nGood(next)+"/"+next.length,"count"));
+    return el;
+  }
+  function drawScores(){
+    const chart=byId("scores");
+    chart.replaceChildren();
+    names.forEach((name,id)=>{
+      const data=selection.filter(t=>+t.candidate.sample_id===id);
+      if(data.length)chart.append(scoreRow(data,id));
+    });
+    chart.append(scoreRow(selection,null));
+  }
+  function chooseSample(id){
+    active=id;
+    byId("scores").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",String(+b.dataset.id===id)));
+    const items=selection.filter(x=>+x.candidate.sample_id===id).sort((a,b)=>
+      +a.candidate.beta_z_um-+b.candidate.beta_z_um || +a.candidate.seed-+b.candidate.seed);
+    txt("sample",names[id]+" · "+items.length+(items.length===1?" start":" starts"));
+    const list=byId("starts");
+    list.replaceChildren();
+    for(const item of items){
+      const b=item.candidate, a=item.baseline;
+      const d=paired?+b.score_100-a.score_100:null;
+      const el=document.createElement("button");
+      el.type="button";el.className="row";el.dataset.key=item.key;
+      el.append(span(b.seed),span(signed(b.beta_z_um,Number.isInteger(+b.beta_z_um)?0:1)),
+        span(fmt(a?.score_100),"paired"),span(fmt(b.score_100)),span(paired?signed(d):"","paired "+color(d)));
+      el.addEventListener("click",()=>detail(item));
+      list.append(el);
+    }
+    detail(items.find(x=>x.key===current) || items.find(x=>+x.candidate.score_100===0 || (x.baseline&&+x.baseline.score_100===0)) || items[0]);
+  }
+  const measures=[
+    ["Score / 100","score_100",2],["Zone error · mrad","error_mrad",4],
+    ["Axis distance gap · °","chosen_axis_extra_mrad",2,.18/Math.PI],
+    ["Defocus error · nm","defocus_error_nm",1],["α height error · nm","alpha_height_error_nm",2],
+    ["Saved offset · %","saved_fraction",1,100],["Final offset · %","offset_fraction",1,100],
+    ["Total time · s","seconds",1],["Orientation and tilt · s","tilt_s",1],
+    ["Final capture · s","final_capture_s",1],["Diffraction frames","diffraction_frames",0],
+    ["Survey frames","survey_frames",0],["Wide images","wide_frames",0],
+    ["Observed β steps","observed_steps",0],["Estimated β height · µm","beta_fit_nm",2,.001],
+    ["Peak wide offset · %","largest_wide_fraction",1,100],
+    ["Largest β step · °","max_beta_step_deg",3],["Final α · °","alpha_end_deg",2],
+    ["Final β · °","beta_end_deg",2],["BM-Ceta acquisitions","ceta_acquisitions",0],
+    ["Maximum full well · %","max_full_well_fraction",2,100]
+  ];
+  function detail(item){
+    current=item.key;
+    byId("starts").querySelectorAll("button").forEach(b=>b.setAttribute("aria-pressed",String(b.dataset.key===current)));
+    const a=item.baseline,b=item.candidate;
+    txt("target",paired?(a.initial_target && b.initial_target ?
+        (a.initial_target===b.initial_target?"Same initial target":"Different initial targets"):"Initial target unconfirmed"):"Candidate only");
+    txt("run","Seed "+b.seed+" · β height "+signed(b.beta_z_um,Number.isInteger(+b.beta_z_um)?0:1)+" µm");
+    txt("caption","Base seed "+b.base_seed+" · "+(b.image_lod||"No saved frame")+" · "+(b.identity_consistent==="True"?"Consistent target":b.identity_consistent==="False"?"Review identity":"No identity check"));
+    const body=byId("stats");
+    body.replaceChildren();
+    for(const [label,key,places,mult=1] of measures){
+      const row=document.createElement("tr");
+      const heading=document.createElement("th");
+      heading.scope="row";heading.textContent=label;row.append(heading);
+      for(const trial of [a,b]){
+        const cell=document.createElement("td");
+        if(trial===a)cell.className="paired";
+        cell.textContent=!trial||missing(trial[key])?"—":fmt(+trial[key]*mult,places);
+        row.append(cell);
+      }
+      body.append(row);
+    }
+    const issues=byId("issues");issues.replaceChildren();
+    for(const r of [a,b]){
+      if(!r || !r.error)continue;
+      const p=document.createElement("p");
+      p.className="error";p.textContent=versions[r.controller]+" · "+r.error;
+      issues.append(p);
+    }
+  }
+  options(panel,Object.entries(labels).filter(([key])=>rows.some(r=>r.cohort===key)),"matched");
+  panel.addEventListener("change",changePanel);
+  height.addEventListener("change",changeHeight);
+  seed.addEventListener("change",changeSeed);
+  changePanel();
+})();
+</script>
+</body>
+</html>

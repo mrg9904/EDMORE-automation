@@ -47,6 +47,27 @@ def test_missing_reflections_fail_closed():
     assert reflections(np.empty((0,7))).shape == (0,4)
 
 
+@pytest.mark.parametrize('fault',[None,'same_frame','same_sign','weak','off_plane','oblique'])
+def test_subdominant_friedel_mate_needs_independent_geometric_agreement(fault):
+    rows=np.array([[15.,6.,-1.95,36000.,4.,15.,6.],
+                   [15.,6.,-2.02,7800.,8.,-15.,-6.]])
+    if fault=='same_frame':
+        rows[1,4]=4.
+    if fault=='same_sign':
+        rows[1,5:]*=-1
+    if fault=='weak':
+        rows[1,3]=2000.
+    if fault=='off_plane':
+        rows[1,2]=(-2.07)
+    if fault=='oblique':
+        rows[1,6]=-1.
+    assert not len(reflections(rows))
+    vectors=reflections(rows,recover_pairs=True)
+    assert len(vectors)==int(fault is None)
+    if fault is None:
+        assert -2.02<vectors[0,2]<-1.95 and vectors[0,3]==36000.
+
+
 @pytest.mark.parametrize('sign', [-1, 1])
 def test_diagonal_walk_cancels_particle_elevation(sign):
     rng = np.random.default_rng(14)

@@ -105,6 +105,34 @@ def radial_support(image, px, particles):
     return result
 
 
+def single_targets(image,px,central,particles):
+    """Avoid a probe footprint that contains two independently resolved objects."""
+    if not central:
+        return central
+    c=(len(image)-1)/2
+    pool=[p for p in particles if p.strength>=11 and
+          (c-np.max(abs(p.xy-c)))*px>max(14.,.7*p.diameter_nm+4.)]
+    if len(pool)<2:
+        return central
+    points=np.array([p.xy for p in pool])
+    sizes=np.array([p.diameter_nm for p in pool])
+    distance=np.linalg.norm(points[:,None]-points[None,:],axis=2)*px
+    # Two contours on one concentric core or one rim do not count twice.
+    separate=distance>.45*(sizes[:,None]+sizes[None,:])
+    def isolated(candidate):
+        radius=17. if candidate.diameter_nm<20. else 23.
+        inside=np.linalg.norm(points-candidate.xy,axis=1)*px<radius+.3*sizes
+        return not separate[np.ix_(inside,inside)].any()
+    primary=[p for p in central if isolated(p)]
+    if primary:
+        return primary
+    # In a crowded central circle an isolated object near a corner can
+    # still have enough surrounding pixels for the subsequent XY match.
+    outer=[p for p in pool if np.linalg.norm(p.xy-c)>=.44*len(image) and isolated(p)]
+    outside=[p for p,s in zip(outer,radial_support(image,px,outer)) if s>=.75]
+    return outside or central
+
+
 def surrounding_contrast(image, px, particles):
     """Penalty for other objects that can contribute to a local diffraction pattern.
 

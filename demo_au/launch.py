@@ -3,6 +3,7 @@ import argparse, base64, contextlib, ctypes, hashlib, json, math, os, socket, su
 from ctypes import wintypes
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import urlencode
 import cv2
 import numpy as np
 import psutil
@@ -11,14 +12,16 @@ from playwright.sync_api import sync_playwright
 HERE=Path(__file__).resolve().parent
 ROOT=HERE.parents[1]
 CODE=HERE.parent
-VERSION='shared optics'
+VERSION='v70'
 SAMPLE='Au_on_holey_carbon'
-TITLE='AutoZoneAxis - Au - English'
+SPECIMENS={'au':(SAMPLE,'Au on holey carbon','Au',17350),
+           'zno':('needles_on_holey','ZnO needles on holey carbon','ZnO',911745)}
+RUNTIME=Path(os.environ.get('AUTOZONE_TWIN_ROOT',ROOT)).resolve()
 if (ROOT/'.browsers').is_dir():
     os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH',str(ROOT/'.browsers'))
-os.environ.update(EDMORE=str(ROOT/'EDMORE'),
+os.environ.update(EDMORE=str(RUNTIME/'EDMORE'),
                   TEM_TWIN_INSTRUMENT='titan_3217',TEM_TWIN_FAST='0',TEM_TWIN_WAVE_CACHE='1',TEM_TWIN_LEAN='1')
-sys.path[:0]=[str(CODE),str(ROOT/'MLM3_Challenges')]
+sys.path[:0]=[str(CODE),str(RUNTIME/'MLM3_Challenges')]
 from mlm3 import zone_axis as za
 from zones_solution import run
 from microscope import observer
@@ -37,13 +40,13 @@ def preview(image,diff):
     lo,hi=np.percentile(a,[.15,99.9])
     return cv2.imencode('.png',np.clip((a-lo)*255/max(hi-lo,1e-6),0,255).astype('uint8'))[1].tobytes()
 
-def geometry():
+def geometry(title):
     u=ctypes.windll.user32
     rect=wintypes.RECT()
     u.SystemParametersInfoW(48,0,ctypes.byref(rect),0)
     w,h=rect.right-rect.left,rect.bottom-rect.top
     split=max(int(.665*w),min(970,w-390))
-    wnd=u.FindWindowW(None,TITLE) or ctypes.windll.kernel32.GetConsoleWindow()
+    wnd=u.FindWindowW(None,title) or ctypes.windll.kernel32.GetConsoleWindow()
     if wnd and u.IsWindowVisible(wnd):
         u.ShowWindow(wnd,9)
         u.MoveWindow(wnd,rect.left+split,rect.top,w-split,h,True)
@@ -59,13 +62,14 @@ def available(port):
     raise RuntimeError('No free Twin ports found.')
 
 @contextlib.contextmanager
-def twin(folder,port,record):
+def twin(folder,port,record,specimen='au'):
+    _,label,material,_=SPECIMENS[specimen]
     pageport=port+1254
     logfile=folder/'server.log'
     args=[sys.executable,'-u','-m','tem_twin3','--no-browser','--no-workbench','--host','127.0.0.1',
           '--web-host','127.0.0.1','--page-port',str(pageport),'--port',str(port),'--link-port',str(port+1253)]
     with logfile.open('wb') as out:
-        server=subprocess.Popen(args,cwd=ROOT/'EDMORE/vendor/talos-twin',stdout=out,stderr=subprocess.STDOUT,
+        server=subprocess.Popen(args,cwd=RUNTIME/'EDMORE/vendor/talos-twin',stdout=out,stderr=subprocess.STDOUT,
                    creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
     def ready(message):
         start=time.monotonic()
@@ -85,13 +89,14 @@ def twin(folder,port,record):
                 if not record:
                     cdp=page.context.new_cdp_session(page)
                     wid=cdp.send('Browser.getWindowForTarget')['windowId']
-                    cdp.send('Browser.setWindowBounds',dict(windowId=wid,bounds=geometry()))
+                    cdp.send('Browser.setWindowBounds',dict(windowId=wid,bounds=geometry(f'AutoZoneAxis - {material} - English')))
                 page.route('https://**/*',lambda route:route.abort())
-                page.goto(f'http://127.0.0.1:{pageport}/?skin=jeol&layoutmenu=0',wait_until='domcontentloaded')
+                query=urlencode(dict(skin='jeol',layoutmenu=0,title=f'TEM twin | {material}'))
+                page.goto(f'http://127.0.0.1:{pageport}/?{query}',wait_until='domcontentloaded')
                 page.wait_for_selector('html.skin-jeol #uxCol.v-jeol')
                 page.wait_for_selector('.lv-row #screen')
                 if (HERE/'guide.js').is_file():
-                    page.evaluate((HERE/'guide.js').read_text(encoding='utf8'),dict(steps=TABS,sample='Au on holey carbon'))
+                    page.evaluate((HERE/'guide.js').read_text(encoding='utf8'),dict(steps=TABS,sample=label))
                 ready('Twin ready at')
                 yield page
             finally:browser.close()
@@ -107,8 +112,9 @@ def twin(folder,port,record):
             server.wait(timeout=20)
 
 class Guide(Narration):
-    def __init__(self,page,folder,record):
+    def __init__(self,page,folder,record,specimen='au'):
         self.page,self.folder,self.record=page,folder,record
+        self.sample,self.label,self.material,_=SPECIMENS[specimen]
         self.init_trace()
         self.started=time.monotonic()
         self.keys=[]
@@ -193,27 +199,27 @@ class Guide(Narration):
             self.page.screenshot(path=str(self.folder/f'ui-{n}.png'))
         self.hold(scan or (self.step in (5,6) and action.startswith('Tilt to ')))
 
-def experiment(g,seed,port):
-    out=g.folder/SAMPLE
+def experiment(g,seed,port,beta_z=0.):
+    out=g.folder/g.sample
     out.mkdir()
     g.phase(1)
     client=za.connect(host='127.0.0.1',port=port)
     m=Monitor(client,g)
     try:
-        g.say('Connect to the local Titan 300 Twin.','Run the Au experiment on a dedicated simulator.')
-        za.prepare(m,SAMPLE,seed)
+        g.say('Connect to the local Titan 300 Twin.',f'Run the {g.material} experiment on a dedicated simulator.')
+        za.prepare(m,g.sample,seed,**({'beta_z_um':beta_z} if beta_z else {}))
         start=time.perf_counter()
         waiting=g.waited
         token=observer.set(g)
         try:
-            result=run(m,SAMPLE,out)
+            result=run(m,g.sample,out)
         finally:observer.reset(token)
         duration=time.perf_counter()-start
         held=g.waited-waiting
         g.phase(9)
         g.say('Hand the final state to the challenge evaluator.',
               'Measure the result independently of the controller.')
-        score=za.score_sample(m,SAMPLE,result,duration)
+        score=za.score_sample(m,g.sample,result,duration)
         (out/'score.json').write_text(json.dumps(score,indent=2,default=float))
         z=1000*json.loads(client.service.autoscript.server.configuration.get_value('twin.metrics'))['eucentricZ_um']
         angle=score['misorientation_mrad']
@@ -226,7 +232,7 @@ def experiment(g,seed,port):
               extra=geom)
         g.say('Review the BM-Ceta exposure log.','Check for saturation and detector damage flags.',
               extra=f"Overexposed {score['overexposed_frames']} | damage risk {score['damage_risk_frames']}")
-        g.say(f"Calculate the Au score: {100*score['score']:.2f}/100.",
+        g.say(f"Calculate the {g.material} score: {100*score['score']:.2f}/100.",
               'Combine alignment, focus, centring, camera checks and elapsed time.',
               np.load(out/'hrtem.npy'),'BM-Ceta | saved HRTEM',
               f"Controller {duration:.1f} s | includes {held:.1f} s of demo holds")
@@ -236,17 +242,28 @@ def experiment(g,seed,port):
 
 def main():
     parser=argparse.ArgumentParser()
-    parser.add_argument('--seed',type=int,default=17350)
+    parser.add_argument('--specimen',choices=SPECIMENS,default='au')
+    parser.add_argument('--seed',type=int)
+    parser.add_argument('--beta-z',type=float,default=0.,help='Beta axis height above alpha in micrometres.')
     parser.add_argument('--port',type=int,default=24730)
     parser.add_argument('--record',action='store_true')
     a=parser.parse_args()
+    sample,label,material,default_seed=SPECIMENS[a.specimen]
+    if a.seed is None:a.seed=default_seed
+    if not math.isfinite(a.beta_z):parser.error('Beta height must be finite.')
+    if sample not in za.SAMPLES:parser.error(f'Specimen {sample} missing from this Twin.')
+    if a.beta_z:
+        import inspect
+        if 'beta_z_um' not in inspect.signature(za.prepare).parameters:
+            parser.error('Set AUTOZONE_TWIN_ROOT to the directory containing both beta-aware repositories.')
     port=available(a.port)
-    folder=HERE.parent/'outputs'/datetime.now().strftime('Au-English-'+('record-' if a.record else 'live-')+'%Y%m%d-%H%M%S')
+    folder=HERE.parent/'outputs'/datetime.now().strftime(material+'-English-'+('record-' if a.record else 'live-')+'%Y%m%d-%H%M%S')
     folder.mkdir(parents=True)
     snapshot(folder)
     if not a.record and sys.platform=='win32':
-        ctypes.windll.kernel32.SetConsoleTitleW(TITLE)
-    print('  AutoZoneAxis   /   Au on holey carbon   /   '+VERSION)
+        ctypes.windll.kernel32.SetConsoleTitleW(f'AutoZoneAxis - {material} - English')
+    print('  AutoZoneAxis   /   '+label+'   /   '+VERSION)
+    print(f'  Twin setup   |   beta axis {a.beta_z:+g} um above alpha   |   automatic resolution')
     print(f'  Titan 300   |   JEOL-style interface   |   seed {a.seed}')
     if not a.record:
         print('  Each action holds for 5 seconds. Space pauses or resumes.')
@@ -256,14 +273,15 @@ def main():
     print('  Starting a dedicated local Twin on port',port,flush=True)
     print('  Files:',folder,flush=True)
     (folder/'run.json').write_text(json.dumps(dict(seed=a.seed,port=port,record=a.record,stages=STAGES,
-                 tabs=TABS,version=VERSION,sample=SAMPLE,interval_s=5),indent=2))
+                 tabs=TABS,version=VERSION,sample=sample,label=label,material=material,
+                 beta_z_um=a.beta_z,interval_s=5),indent=2))
     (HERE/('record-path.txt' if a.record else 'live-path.txt')).write_text(str(folder),encoding='utf8')
     try:
-        with twin(folder,port,a.record) as page:
-            g=Guide(page,folder,a.record)
+        with twin(folder,port,a.record,a.specimen) as page:
+            g=Guide(page,folder,a.record,a.specimen)
             try:
                 with (folder/'solver.log').open('w',encoding='utf8') as raw,contextlib.redirect_stdout(raw):
-                    experiment(g,a.seed,port)
+                    experiment(g,a.seed,port,a.beta_z)
                 if (HERE/'replay.py').exists():
                     from replay import build
                     g.log('  Replay: '+str(build(folder)))

@@ -5,12 +5,22 @@ from playwright.sync_api import sync_playwright
 here=Path(__file__).resolve().parent
 sys.path.insert(0,str(here))
 import launch
-folder=Path((here/'record-path.txt').read_text())
+folder=Path(sys.argv[1] if len(sys.argv)>1 else (here/'record-path.txt').read_text('utf8').strip()).resolve()
 timeline=[json.loads(line) for line in (folder/'timeline.jsonl').read_text().splitlines()]
 assert not re.search(r'[\u4e00-\u9fff]', (folder/'terminal.log').read_text('utf8'))
 assert all(t['n']==i+1 and t['why'] and t['action'] for i,t in enumerate(timeline))
 assert [t['step'] for t in timeline]==sorted(t['step'] for t in timeline)
-zones=json.loads((folder/launch.SAMPLE/'zones.json').read_text())
+info=json.loads((folder/'run.json').read_text('utf8'))
+specimen=next(k for k,s in launch.SPECIMENS.items() if s[0]==info['sample'])
+def check_material(page):
+    title=page.title()
+    if specimen=='zno':
+        assert 'ZnO' in title and 'Gold' not in title
+        assert not re.search(r'\bAu\b|\bgold\b',page.locator('body').inner_text(),re.I)
+        assert not re.search(r'\bAu\b|\bgold\b',(folder/'terminal.log').read_text('utf8'),re.I)
+    else:
+        assert 'Au' in title
+zones=json.loads((folder/info['sample']/'zones.json').read_text())
 assert sum(t['action'].startswith('Record diffraction frame') for t in timeline)==zones['frames']
 assert len({t['step'] for t in timeline})==9
 def check_en(page):
@@ -24,6 +34,7 @@ with sync_playwright() as pw:
     page.goto((folder/'index.html').as_uri())
     page.wait_for_selector('#chapters button')
     check_en(page)
+    check_material(page)
     assert page.locator('#purpose b').inner_text()=='MOTIVATION'
     page.keyboard.press('Space')
     assert page.locator('#timer').inner_text()=='Paused'
@@ -51,6 +62,22 @@ with sync_playwright() as pw:
     for w,h in [(1420,880),(1024,750),(390,810)]:
         page.set_viewport_size(dict(width=w,height=h))
         assert page.evaluate('document.documentElement.scrollWidth<=innerWidth+1'),w
+    page.goto((folder/'highlights.html').as_uri())
+    page.wait_for_selector('#chapters button')
+    check_en(page)
+    check_material(page)
+    assert page.locator('#count').inner_text().startswith('Highlight ')
+    ix=page.evaluate('events.map(d=>[d.n,d.frame_n,d.action,d.step])')
+    assert 9<=len(ix)<len(timeline)
+    assert {i[3] for i in ix}==set(range(1,10))
+    for n,frame,action,stage in ix:
+        assert timeline[n-1]['action']==action
+        latest=next((e['n'] for e in reversed(timeline[:n]) if e['frame']),None)
+        assert latest==frame
+    page.click('#final')
+    page.wait_for_function('document.querySelector("#image").naturalWidth===1024')
+    page.click('#chapters button:last-child')
+    assert '9 / 9' in page.locator('#no').inner_text()
     assert not errors,errors
     print('Replay language, controls, timing and frames OK',flush=True)
     browser.close()
@@ -58,9 +85,10 @@ out=folder/'ui-test'
 out.mkdir(exist_ok=True)
 with tempfile.TemporaryDirectory(dir=out) as d:
     tmp=Path(d)
-    with launch.twin(tmp,launch.available(25300),True) as page:
+    with launch.twin(tmp,launch.available(25300),True,specimen) as page:
         check_en(page)
-        g=launch.Guide(page,tmp,False)
+        check_material(page)
+        g=launch.Guide(page,tmp,False,specimen)
         try:
             g.phase(1)
             page.evaluate("""() => {

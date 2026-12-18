@@ -48,4 +48,37 @@ def test_restore_illumination_and_preserve_model_on_bad_focus(tmp_path,monkeypat
     result=af.autofocus(m,tmp_path,175.)
     assert not result['accepted'] and af.focus_target(result)==pytest.approx(-232.7)
     assert o.intensity==.65
+    assert o.focusing.tem.defocus==0.
     assert not json.loads((tmp_path/'focus.json').read_text())['accepted']
+
+
+@pytest.mark.parametrize('predicted',[-1500.,980.,-80.,25.,0.])
+def test_screen_residual_after_geometric_prefocus(tmp_path,monkeypatch,predicted):
+    moves=[]
+    class Lens:
+        @property
+        def defocus(self):
+            return moves[-1]*1.e-9 if moves else 0.
+        @defocus.setter
+        def defocus(self,val):
+            moves.append(val*1.e9)
+    lens=Lens()
+    o=NS(intensity=.62,spot_size_index=1,focusing=NS(tem=lens),
+         aperture_mechanisms=NS(get_mechanism=lambda name:NS(aperture=NS(name='150'))))
+    m=NS(optics=o,detectors=NS(screen=NS(insert=lambda:None)))
+    monkeypatch.setattr(af,'set_mag',lambda *args:None)
+    truth=predicted+8.
+    def frame(m,time,n):
+        sign=1 if o.intensity>af.CROSSOVER else -1
+        return simulate(sign,truth+1.e9*lens.defocus,8+sign),.60873893
+    monkeypatch.setattr(af,'flu',frame)
+    result=af.autofocus(m,tmp_path,predicted)
+    assert result['accepted'] and result['measured_nm']==pytest.approx(truth,abs=1.)
+    assert af.focus_target(result)==pytest.approx(af.SCHERZER_NM-truth,abs=1.)
+    assert o.intensity==.62 and lens.defocus==0.
+    if abs(predicted)>100.:
+        assert result['residual_nm']==pytest.approx(8.,abs=1.)
+        assert moves[-2]==pytest.approx(-predicted)
+        assert predicted<0. or moves[-3]<moves[-2]
+    else:
+        assert not moves and 'bias_nm' not in result

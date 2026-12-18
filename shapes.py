@@ -5,6 +5,48 @@ import cv2
 from particle_search import Particle
 from filaments import filaments as tubes
 
+
+def short_rod(image, px, target):
+    """Replace a compact detection on a rod cap with its verified midpoint."""
+    med=float(np.median(image))
+    if not np.isfinite(med) or med<=0. or not 0.<px<=1.:
+        return None
+    s=cv2.GaussianBlur(image.astype('float32')/med,(0,0),1.1)
+    kernel=np.ones((3,3),'uint8')
+    # A cap can look like a sphere to the band-pass detector. Require a
+    # closed elongated contour containing that cap at multiple thresholds.
+    observations=[]
+    for level in (.70,.80,.86,.91,.94):
+        mask=cv2.morphologyEx(np.uint8(s<level),cv2.MORPH_CLOSE,kernel)
+        for c in cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)[0]:
+            if c.min()<7 or c.max()>=len(s)-7:
+                continue
+            centre,dims,theta=cv2.minAreaRect(c)
+            w,h=sorted(dims)
+            if not (4.<w*px<32. and 25.<h*px<150. and 3.*w<h<8.*w
+                    and cv2.contourArea(c)>.7*w*h
+                    and .35*w*px<target.diameter_nm<2.5*w*px
+                    and cv2.pointPolygonTest(c,tuple(target.xy),True)>=-1.):
+                continue
+            phi=np.deg2rad(theta+(90 if dims[1]>dims[0] else 0))
+            axis=np.array([np.cos(phi),np.sin(phi)])
+            tips=np.array(centre)+np.outer([-.5,.5],axis)*h
+            observations.append((level,tips,w))
+    if len(observations)<3 or len({v[0] for v in observations})!=len(observations):
+        return None
+    ends=np.array([v[1] for v in observations])
+    vec=ends[:,1]-ends[:,0]
+    reverse=vec@vec[0]<0
+    ends[reverse]=ends[reverse,::-1]
+    tips=np.median(ends,axis=0)
+    width=float(np.median([v[2] for v in observations]))
+    stable=np.linalg.norm(ends-tips,axis=2).max(axis=1)<=max(2.,.18*width)
+    if stable.sum()<max(3,len(ends)-1) or not clear_ends(s,tips,width):
+        return None
+    length=np.linalg.norm(tips[1]-tips[0])
+    return Particle(*tips.mean(axis=0),float(np.sqrt(width*length)*px),target.strength)
+
+
 def needles(s,px):
     mask=cv2.morphologyEx(np.uint8(s<.91),cv2.MORPH_CLOSE,np.ones((3,3),'uint8'))
     contours,_=cv2.findContours(mask,cv2.RETR_EXTERNAL,cv2.CHAIN_APPROX_SIMPLE)
@@ -206,7 +248,7 @@ def shaft_location(image, ends, width, limit):
                 tip_shift_px=changes, transverse_px=float(dx))
 
 
-def square_outline(s, px, xy, radius_nm=17., *, contains=True):
+def square_outline(s, px, xy, radius_nm=17., *, contains=True, large=False):
     """Recover a square cut by a support from two pairs of opposing edges."""
     x,y=np.rint(xy).astype(int)
     radius=int((radius_nm+40.)/px)
@@ -221,7 +263,9 @@ def square_outline(s, px, xy, radius_nm=17., *, contains=True):
     lines=lines.reshape(-1,2,2)+np.array([x0,y0])
     delta=lines[:,1]-lines[:,0]
     length=np.linalg.norm(delta,axis=1)
-    keep=(length*px>6.)&(length*px<60.)
+    short,long=(11.,86.) if large else (6.,60.)
+    lower,upper=(41.,81.) if large else (10.,50.)
+    keep=(length*px>short)&(length*px<long)
     if not 4<=keep.sum()<=80:
         return None
     directions=delta[keep]/length[keep,None]
@@ -236,7 +280,7 @@ def square_outline(s, px, xy, radius_nm=17., *, contains=True):
         v/=np.linalg.norm(v)
         u=v[::-1]*[1,-1]
         span=abs((mid[i]-mid[j])@u)
-        if not 10<span*px<50 or abs((mid[i]-mid[j])@v)>span*.65:
+        if not lower<span*px<upper or abs((mid[i]-mid[j])@v)>span*.65:
             continue
         if min(length[i],length[j])<.27*span or max(length[i],length[j])>span*1.22:
             continue
@@ -247,7 +291,12 @@ def square_outline(s, px, xy, radius_nm=17., *, contains=True):
             if abs(u@v)>.085 or abs(np.log(w/h))>.16:
                 continue
             centre=np.linalg.solve([u,v],[cu,cv])
-            reach=min(radius_nm,.53*min(w,h)*px) if contains else radius_nm
+            if large and contains:
+                # A small detection at a support crossing can fall almost
+                # at a corner. Test containment along both measured normals.
+                if abs((centre-xy)@u)>.53*w or abs((centre-xy)@v)>.53*h:
+                    continue
+            reach=min(radius_nm,(.74 if large else .53)*min(w,h)*px) if contains else radius_nm
             if np.linalg.norm(centre-xy)*px>reach:
                 continue
             def margin(q,ii,r):
@@ -261,12 +310,40 @@ def square_outline(s, px, xy, radius_nm=17., *, contains=True):
         return None
     ref,size,best,angle=max(results,key=lambda r:r[2])
     plausible=[r for r in results if r[2]>.9*best]
-    if any(np.linalg.norm(p-ref)*px>4. for p,_,_,_ in plausible):
+    if large and len(plausible)<2:
+        return None
+    if any(np.linalg.norm(p-ref)*px>(10. if large else 4.) for p,_,_,_ in plausible):
         return None
     centre=np.median([p for p,_,_,_ in plausible],axis=0)
     particle=Particle(*centre,float(size),float(best*30))
     particle.edge_angle=angle
     return particle
+
+
+def expanded_square(before,old_px,old,after,px,point):
+    """Confirm an enclosing square in two images at different scales."""
+    if (min(px,old_px)<=0. or old_px<1.5*px or
+            max(old.diameter_nm,point.diameter_nm)>=20.):
+        return None
+    positions=[]
+    for image,scale,p in ((after,px,point),(before,old_px,old)):
+        median=float(np.median(image))
+        if not np.isfinite(median) or median<=0.:
+            return None
+        full=square_outline(image.astype('float32')/median,scale,p.xy,55.,large=True)
+        if full is None:
+            return None
+        positions.append((full,(full.xy-p.xy)*scale))
+    (new,delta),(prior,shift)=positions
+    # The same image rotation is used at both search magnifications.
+    # The two centre displacements are measured relative to the matched
+    # feature, cancelling lens walk and translation between exposures.
+    size=min(new.diameter_nm,prior.diameter_nm)
+    if (abs(new.diameter_nm-prior.diameter_nm)>.15*size
+            or abs(np.sin(2*(new.edge_angle-prior.edge_angle)))>.16
+            or np.linalg.norm(delta-shift)>.12*size):
+        return None
+    return new
 
 
 @lru_cache(maxsize=1)
@@ -310,6 +387,47 @@ def vertex_continuation(s, centre, radius, degrees):
                   y.reshape(-1,len(distance)).astype('float32'),cv2.INTER_LINEAR)
     spans=np.ptp(roi.reshape(3,-1,len(distance)),axis=1)
     return np.percentile(spans,35,axis=1)
+
+
+def prism_centre(s,px,xy,width_nm):
+    """Confirm a final survey centre from a closed, nearly equilateral outline."""
+    # An edge of the support can win the correlation with one prism side.
+    # Fit the whole contour to the same candidate at several thresholds.
+    x,y=np.rint(xy).astype(int)
+    r=35
+    patch=s[y-r:y+r+1,x-r:x+r+1]
+    if patch.shape!=(2*r+1,)*2 or not np.isfinite(patch).all():
+        return None
+    side=width_nm/px
+    markers=[]
+    for level in (.82,.85,.88,.91,.94):
+        mask=cv2.morphologyEx(np.uint8(patch<level),cv2.MORPH_CLOSE,np.ones((2,2),np.uint8))
+        choices=[]
+        for c in cv2.findContours(mask,cv2.RETR_LIST,cv2.CHAIN_APPROX_SIMPLE)[0]:
+            area=cv2.contourArea(c)
+            if c.min()<=0 or c.max()>=2*r or area<.12*side*side:
+                continue
+            enclosed,t=cv2.minEnclosingTriangle(c)
+            if t is None or area<.69*enclosed:
+                continue
+            ends=t.reshape(3,2)
+            lengths=np.linalg.norm(ends-np.roll(ends,1,axis=0),axis=1)
+            # The even-sized closing kernel shifts both pixel axes by one.
+            estimate=ends.mean(0)-r-1+[x,y]
+            if (not .70*side<lengths.mean()<1.30*side or np.ptp(lengths)>.25*lengths.mean()
+                    or np.linalg.norm(estimate-xy)>.28*side):
+                continue
+            choices.append(estimate)
+        if choices:
+            if np.linalg.norm(np.ptp(choices,axis=0))>2.:
+                return None
+            markers.append(np.mean(choices,axis=0))
+    if len(markers)<2:
+        return None
+    centre=np.median(markers,axis=0)
+    if np.max(np.linalg.norm(markers-centre,axis=1))>1.5:
+        return None
+    return centre
 
 
 def prisms(s,px):

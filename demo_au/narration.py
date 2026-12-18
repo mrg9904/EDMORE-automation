@@ -1,10 +1,10 @@
-"""English observation layer for the Au demo. No extra stage moves or exposures."""
+"""English observation layer for the Twin. No extra stage moves or exposures."""
 import math
 from pathlib import Path
 import numpy as np
 
-STAGES = ['Load and pre-align', 'Set eucentric height', 'Find and centre Au',
-          'Verify the probe on Au', 'Survey diffraction', 'Refine the zone axis',
+STAGES = ['Load and pre-align', 'Set alpha eucentric height', 'Find and centre the target',
+          'Verify the probe on target', 'Survey diffraction', 'Refine the zone axis',
           'Measure focus and check the target', 'Record HRTEM', 'Evaluate the result']
 TABS = ['Setup', 'Height', 'Search', 'Probe', 'Survey', 'Zone axis', 'Relock', 'HRTEM', 'Score']
 PROBES = {
@@ -13,12 +13,16 @@ PROBES = {
     'alpha_probe': 'Measure the response of opposite reflections at fixed beta.',
     'lattice_check': 'Verify a weaker lattice using a different alpha angle.',
     'independent_pair': 'Check a second, non-parallel reflection at its predicted alpha angle.',
+    'balance': 'Find the angle where the opposite reflections have equal intensity at fixed beta.',
+    'signed_bragg': 'Check which member of an independent pair is brighter on each side of its crossing.',
+    'harmonic_return': 'Confirm that the original row of reflections returns at the starting tilt.',
     'survey': 'Sample a distinct orientation for lattice indexing.',
     'initial': 'Check which opposite reflections are visible near the predicted axis.',
     'approach': 'Move closer to the predicted zone without a large jump.',
     'probe': 'Measure how opposite reflections respond to a small tilt.',
     'bracket': 'Locate the two intensity maxima on opposite sides of Bragg excitation.',
     'verify': 'Check the refined orientation against a new exposure.',
+    'verify_residual': 'Retain the next small correction only if the intensity balance improves.',
     'bragg': 'Sample a predicted Bragg maximum to constrain a weak reflection.',
     'fill': 'Fill a missing view because the sparse fit was inconclusive.',
     'reference_check': 'Check whether a previously strong orientation still diffracts.',
@@ -38,7 +42,7 @@ def norm(x):
 class Monitor:
     """Forward the original SDK operations, including their return values."""
     groups={'service','autoscript','server','configuration','vacuum','column_valves','optics',
-            'deflectors','magnification','focusing','tem','camera_length','stigmators',
+            'deflectors','magnification','focusing','tem','camera_length','stigmators','blanker',
             'aperture_mechanisms','beam_stopper','detectors','screen','specimen','stage','acquisition'}
     methods={'insert','retract','get_value','open','blank','unblank','absolute_move',
              'get_mechanism','acquire_camera_image','acquire_camera_image_advanced','measure_current'}
@@ -86,6 +90,7 @@ class Narration:
         self.c2_hole=None
         self.current=None
         self.indexed=False
+        self.target_selected=False
     def phase(self,n):
         if n!=self.step:
             self.finish_tilt()
@@ -111,7 +116,13 @@ class Narration:
             elif key=='twin.holder=in':
                 say('Insert the holder.','Seat the specimen in the simulated microscope column.')
             elif key.startswith('twin.msample='):
-                say('Load Au nanoparticles on holey carbon.','Use isolated gold crystals for the alignment demo.')
+                say(f'Load {self.label}.','Find one isolated crystal for the alignment demo.')
+            elif key.startswith('twin.state=') and 'betaZ_um' in key:
+                import json
+                offset=float(json.loads(key.split('=',1)[1])['betaZ_um'])
+                say(f'Set the simulated beta height offset to {offset:+g} um.',
+                    'Test whether tracking can follow the particle without knowing this offset.'
+                    if offset else 'Use the shared eucentric height for the standard challenge.')
             elif key.startswith('twin.randomize='):
                 say(f"Apply the challenge start conditions (seed {key.split('=')[1]}).",
                     'Test recovery from unknown height and optical offsets.')
@@ -119,11 +130,11 @@ class Narration:
             say('Open the column valves after vacuum is ready.','Allow electrons to reach the specimen.')
         elif path=='optics.beam_stopper.retract':
             say('Retract the beam stop.','Keep the central beam visible for calibration.')
-        elif path in ('optics.blank','optics.unblank'):
+        elif path in ('optics.blank','optics.unblank','optics.blanker.blank','optics.blanker.unblank'):
             self.blank=path.endswith('.blank')
             if self.blank:
                 if self.step==3:self.phase(4)
-                say('Blank the beam.','Block illumination while cycling the fluorescent screen.')
+                say('Blank the beam.','Protect the camera and specimen while changing the optical settings.')
             else:
                 say('Unblank the beam.', 'Illuminate the screen for beam alignment.' if self.step==4 else
                     'Illuminate the specimen for imaging.')
@@ -203,7 +214,7 @@ class Narration:
         elif path=='optics.magnification.value':
             self.mag=val=int(v.nominal)
             why={2:'Resolve the same specimen texture before and after tilt.',
-                 3:'Locate isolated particles.' if val<=94000 else 'Measure the Au centre more precisely.',
+                 3:'Locate isolated particles.' if val<=94000 else 'Measure the particle centre more precisely.',
                  4:'Keep the probe in view while correcting its position.',
                  7:'Match the original survey scale for registration.',
                  8:'Sample the crystal lattice while keeping the target in view.'}
@@ -221,7 +232,7 @@ class Narration:
                  'Reset focus before changing imaging conditions.' if abs(val)<.01 else
                  'Enhance specimen texture for tilt registration.' if self.step==2 else
                  'Match the focus of the reference image.' if self.step==7 else
-                 'Increase edge contrast to locate the Au particle.')
+                 'Increase edge contrast to locate the particle.')
             message=(f'Set defocus to {val:+.1f} nm.',why)
         elif path=='optics.intensity':
             val=round(v,7)
@@ -269,7 +280,7 @@ class Narration:
         say=self.say
         phase=self.phase
         if event=='prealign':
-            say('Start broad-beam alignment.','Correct the beam tilt before measuring height or selecting Au.')
+            say('Start broad-beam alignment.','Correct the beam tilt before measuring height or selecting a particle.')
         elif event=='c2_start':
             self.c2_hole=d['hole']
             say(f"Centre the {self.c2_hole} um C2 aperture on Flucam.",
@@ -323,27 +334,42 @@ class Narration:
                 'Reduce lateral motion when tilting the sample.',
                 extra=f"Z readback {d['value']*1e6:+.4f} um"+(' | joint fit' if d.get('joint') else ''))
         elif event=='search':
+            self.target_selected=False
             phase(3)
         elif event=='survey':
             say(f"Set a {d['limit']:g} nm centring threshold at {d['mag']/1000:g} kx.",
                 'Choose when to stop mechanical XY corrections.')
         elif event=='particle':
             p=d['target']
-            extra=f"{d['count']} candidates | {d['usable']} usable"+self.reuse(d.get('camera',{}))
+            self.target_selected=p is not None
+            extra=f"{d['count']} candidate"+('' if d['count']==1 else 's')+f" | {d['usable']} usable"+self.reuse(d.get('camera',{}))
             if p is not None:
                 extra+=f" | offset {norm(p.xy-d['mid'])*d['pixels']:.1f} nm"
-                say(f"Acquire a BM-Ceta survey and select a {p.diameter_nm:.1f} nm Au particle.",
+                target='ZnO needle' if self.material=='ZnO' else f'{p.diameter_nm:.1f} nm Au particle'
+                say(f"Acquire a BM-Ceta survey and select a {target}.",
                     'Use the orange outline to measure the offset from the cyan cross.',
-                    Path(d['path']),'BM-Ceta | Au selection',extra)
+                    Path(d['path']),f'BM-Ceta | {self.material} selection',extra)
             else:
                 say('Acquire a BM-Ceta survey. No suitable particle found.',
+                    'Find a needle with both tips visible.' if self.material=='ZnO' else
                     'Check a different field for a better isolated target.',Path(d['path']),'BM-Ceta | survey',extra)
             self.shot=None
         elif event=='move':
+            self.finish_tilt()
+            reason=('Repeat the height measurement on different support texture.' if self.step==2 else
+                    'Search a new patch of support.' if self.step==3 and not self.target_selected else
+                    'Move the target closer to the field centre.')
             say(f"Move the stage by X {d['dx']:+.1f} nm, Y {d['dy']:+.1f} nm.",
-                'Search a new patch of support.' if abs(d['dx'])>=500 else 'Move the target closer to the field centre.')
+                reason)
+        elif event=='tracked_field':
+            say('Acquire another BM-Ceta image after the XY move.',
+                'Locate both needle tips again and measure their midpoint.' if d['verified_ends'] else
+                'Match the target patch and check how much offset remains.',
+                d['image'],'BM-Ceta | centring check',
+                f"Offset {d['distance_nm']:.1f} nm | correlation {d['score']:.3f}")
+            self.shot=None
         elif event=='centered':
-            say('Store the selected Au particle as the reference.',
+            say(f'Store the selected {self.material} target as the reference.',
                 'Recognize the same target after tilting.',extra='Offset before image shift '+vec(d['offset'])+' nm')
         elif event=='condense':
             phase(4)
@@ -380,18 +406,20 @@ class Narration:
             say('Reopen the original survey field at fixed tilt.',
                 {'before_survey':'Check the same particle after probe setup.',
                  'alpha_interval':'Measure drift during the alpha sweep.',
+                 'alpha_recovery':'Confirm the original particle at the intermediate tilt.',
                  'beta_arrival':'Verify the original particle after the beta move.',
                  'weak_arrival':'Check the target before repeating a weak pattern.',
                  'final_identity':'Confirm the particle before high-resolution imaging.'}.get(
                      d['reason'],'Locate the original particle after losing diffraction signal.'))
         elif event=='target_found':
-            say('Register a fresh BM-Ceta image against the survey.',
+            say('Register the latest beta tracking image against the original survey.' if d.get('tracking_image') else
+                'Register a fresh BM-Ceta image against the survey.',
                 'Measure the displacement of the original particle.',d['image'],'BM-Ceta | target check',
                 'Motion '+vec(d['drift'])+' nm | '+d['method'])
             self.shot=None
         elif event=='footprint':
             say('Measure the probe footprint on Flucam.',
-                'Check the beam position against the registered Au target.',d['image'],'Flucam | probe',
+                'Check the beam position against the registered target.',d['image'],'Flucam | probe',
                 f"Radius {d['radius']:.2f} nm | position error {d['error']:.2f} nm")
             self.shot=None
         elif event=='direct_weak':
@@ -416,7 +444,7 @@ class Narration:
                 'Exclude measurements made while the beam was missing the target.')
         elif event=='zones_start':
             phase(5)
-            say('Start with nine alpha views at fixed beta.',
+            say(f"Start with {d.get('views',9)} alpha views at fixed beta.",
                 'Test the orientation fit before requesting more views.')
         elif event=='tracking':
             r=d['record']
@@ -426,11 +454,25 @@ class Narration:
                     self.shot,'BM-Ceta | beta tracking',extra=angles(np.deg2rad(r['ab_deg'])))
                 self.shot=None
             elif r['event']=='xy':
-                say('Move stage XY by '+vec(r['readback_nm'])+' nm (readback).',
+                say('Read back the XY move of '+vec(r['readback_nm'])+' nm.',
                     'Compensate the measured displacement, then check the field again.')
+            elif r['event']=='registered':
+                say('Register the wide field against the reference.',
+                    'Measure the remaining motion before the next stage correction.',
+                    extra='Displacement '+vec(r['residual_nm'])+f" nm | correlation {r['score']:.3f}")
             elif r['event']=='predict_xy':
-                say(f"Advance X by {r['readback_nm']:+.1f} nm (readback).",
+                say(f"Confirm the predictive X move of {r['readback_nm']:+.1f} nm.",
                     'Use the previous beta steps to predict the walk, then verify it in the wide field.')
+            elif r['event']=='alpha_retreat':
+                say(f"Return partway to the last confirmed alpha angle ({r['target_deg']:+.2f} deg).",
+                    'Recover contrast at an intermediate tilt before continuing.')
+            elif r['event']=='fine_retreat':
+                say('Restore the last verified stage angles.',
+                    'Recheck the particle after a fine beta correction obscured it.')
+            elif r['event']=='fine_beta':
+                say(f"Check a fine beta step of {r['step_deg']:+.4f} deg.",
+                    'Compare the measured particle position with the estimated walk.',
+                    extra='Predicted '+vec(r['predicted_nm'])+' nm | Measured '+vec(r['observed_nm'])+' nm')
             elif r['event']=='centred':
                 say(f"Verify centring after a {r['step_deg']:+.3f} deg beta step.",
                     'Choose the next step from the measured motion.',
@@ -448,7 +490,7 @@ class Narration:
             self.shot=None
         elif event=='sparse_fit':
             phase(6)
-            say(f"Fit a candidate Au orientation from {d['count']} views.",
+            say(f"Fit a candidate {self.material} orientation from {d['count']} views.",
                 'Predict a zone axis for independent verification.',extra=angles(d['pole']))
         elif event=='zones_fallback':
             say('Extend the tilt survey.','Check an ambiguous sparse solution against more reflections.')
@@ -465,6 +507,13 @@ class Narration:
             self.finish_tilt()
             say('Confirm the final stage readback.',
                 'Check both axes for backlash before switching to imaging.',extra=angles(d['actual']))
+        elif event=='focus_bias':
+            phase(7)
+            say(f"Set a temporary focus offset of {d['nm']:+.1f} nm.",
+                'Bring the predicted defocus inside the calibrated range.')
+        elif event=='focus_restore':
+            say(f"Restore the focus offset to {d['nm']:+.1f} nm.",
+                'Return to the reference setting before target registration.')
         elif event=='focus_disc':
             phase(7)
             side='above' if d['sign']>0 else 'below'
@@ -497,6 +546,10 @@ class Narration:
             say(f"Choose {d['mag']/1000:g} kx for the {d['size']} x {d['size']} image.",
                 'Balance lattice sampling against the field needed to retain the particle.',
                 extra='Lens shift compensation '+vec(d['lens'])+' nm' if d.get('lens') is not None else '')
+        elif event=='screen_drift':
+            say(f"Correct for {d['seconds']:.1f} s of screen readout.",
+                'Keep the particle centred and check the dose again after the shift.',
+                extra='Image correction '+vec(d['shift'])+' nm')
         elif event=='saved':
             say('Save the unmodified detector array as hrtem.npy.',
                 'Preserve the high-resolution data for inspection.',d['image'],'BM-Ceta | final HRTEM',

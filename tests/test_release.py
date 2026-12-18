@@ -13,12 +13,32 @@ ROOT = Path(__file__).resolve().parents[1]
 def test_controller_bytes():
     lines = (ROOT / "SOURCES.sha256").read_text(encoding="utf-8").splitlines()
     expected = {name: digest for digest, name in (line.split() for line in lines)}
-    assert len(expected) == 24
-    assert {"illumination.py", "probe_lock.py", "alpha_index.py", "tracked_zones.py", "screen_focus.py",
+    assert len(expected) == 26
+    assert {"solution.py", "illumination.py", "probe_lock.py", "alpha_index.py", "axis_balance.py", "tracked_zones.py", "screen_focus.py",
             "tilt_tracking.py"} <= set(expected)
     assert {p.name for p in ROOT.glob("*.py")} == set(expected)
     for name, digest in expected.items():
         assert hashlib.sha256((ROOT / name).read_bytes()).hexdigest() == digest, name
+
+
+def test_v70r_validation_and_entry_point():
+    readme = (ROOT / "README.md").read_text(encoding="utf-8")
+    assert hashlib.sha256((ROOT / "SOURCES.sha256").read_bytes()).hexdigest() in readme
+    assert "EDMORE-automation/solution.py" in readme
+    with (ROOT / "docs/v70r-validation.csv").open(encoding="utf-8", newline="") as f:
+        rows = list(csv.DictReader(f))
+    starts = {(r["sample"], r["seed"]) for r in rows}
+    assert len(starts) == 24 and len(rows) == 72
+    assert len({r["sample"] for r in rows}) == 8
+    for offset, score, positives in [(0, 84.38, 24), (-10, 79.28, 23), (10, 84.01, 24)]:
+        group = [r for r in rows if int(r["beta_z_um"]) == offset]
+        assert len(group) == 24 and {(r["sample"], r["seed"]) for r in group} == starts
+        assert round(mean(float(r["score_100"]) for r in group), 2) == score
+        assert sum(float(r["score_100"]) > 0 for r in group) == positives
+    assert round(mean(float(r["score_100"]) for r in rows), 2) == 82.56
+    assert sum(float(r["angle_mrad"]) <= 1 and float(r["defocus_error_nm"]) <= 10 for r in rows) == 69
+    assert Counter(r["fields"] for r in rows) == {"1": 68, "2": 4}
+    assert all(r["images"] == "1" and r["overexposed"] == r["damage_risk"] == "0" for r in rows)
 
 
 def test_published_benchmark():

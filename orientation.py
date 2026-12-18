@@ -47,7 +47,7 @@ def project(peaks_ab,ab,tau):
 
 
 
-def reflections(rows):
+def reflections(rows,*,recover_pairs=False):
     """Merge Friedel mates and fit the middle of each rocking curve."""
     if not len(rows): return np.empty((0,4))
     left=np.ones(len(rows),bool)
@@ -59,6 +59,16 @@ def reflections(rows):
         left[near]=False
         group=rows[near]
         keep=group[:,3]>.23*rows[k,3]
+        if keep.sum()==1 and recover_pairs:
+            # A well-resolved opposite sign in a different frame can be
+            # much dimmer. Require agreement after lifting both measured
+            # centroids onto the Ewald sphere in specimen coordinates.
+            p=rows[k,5:7]
+            q=group[:,5:7]
+            opposite=q@p < -.985*np.linalg.norm(q,axis=1)*np.linalg.norm(p)
+            distinct=group[:,4]!=rows[k,4]
+            close=np.linalg.norm(group[:,:3]-rows[k,:3],axis=1)<.10
+            keep |= opposite & distinct & close & (group[:,3]>max(4000.,.1*rows[k,3]))
         if keep.sum()<2:continue
         z=group[keep,2]
         w=group[keep,3]
@@ -149,7 +159,9 @@ def nearest(R,A,start):
     dirs/=np.linalg.norm(dirs,axis=1)[:,None]
     dirs*=np.where(dirs[:,2:3]<0,-1,1)
     ab=np.column_stack([np.arctan2(dirs[:,1],dirs[:,2]),-np.arcsin(np.clip(dirs[:,0],-1,1))])
-    distance=np.linalg.norm(ab-start,axis=1)
+    # Unit-vector chord distance is monotone in the physical angle.
+    # Euclidean differences of stage readbacks distort it at finite beta.
+    distance=np.linalg.norm(dirs-rot(*start)[2],axis=1)
     distance[np.any(abs(ab)>np.deg2rad([69,29]),axis=1)]=np.inf
     j=distance.argmin()
     return ab[j],uvw[keep][j]

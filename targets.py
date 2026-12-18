@@ -5,9 +5,9 @@ import numpy as np
 import cv2
 from microscope import (set_mag, move_nm, acquire, observe, SearchSeries,
                         InsufficientField, leave_dark_field)
-from particle_search import Particle, detect, annotate, surrounding_contrast, radial_support
-from shapes import (prisms, needle_segments, survey_needles, follow_ends,
-                    square_outline, shaft_location)
+from particle_search import Particle, detect, annotate, surrounding_contrast, radial_support, single_targets
+from shapes import (prisms, prism_centre, needle_segments, survey_needles, follow_ends,
+                    square_outline, shaft_location, short_rod, expanded_square)
 from filaments import filaments
 
 NEEDLE_MAG = 28500
@@ -144,6 +144,24 @@ def compact_match(before, after, old_px, px, target):
         centre_px=centre.tolist(),peak=peak,alternative=other,zoom=bool(zoom))
 
 
+def enclosing_candidate(image,px,feature,particles):
+    """Require the independently detected centre and four measured sides."""
+    if not 0.<px<=1. or feature.diameter_nm>=20.:
+        return None
+    possible=[p for p in particles if max(24.,1.65*feature.diameter_nm)<p.diameter_nm<53.
+              and 14.<np.linalg.norm(p.xy-feature.xy)*px<.54*p.diameter_nm]
+    if len(possible)!=1:
+        return None
+    hint=possible[0]
+    # Do not just expand the search radius until a large neighbour fits.
+    # Require a bound on the independent centre, size and containment.
+    square=square_outline(image,px,feature.xy,radius_nm=.54*hint.diameter_nm)
+    if (square is None or np.linalg.norm(square.xy-hint.xy)*px>3.
+            or abs(square.diameter_nm-hint.diameter_nm)>.12*hint.diameter_nm):
+        return None
+    return square
+
+
 def _centre_particle(m, sample, out, series):
     n=0
     previous=None
@@ -179,6 +197,12 @@ def _centre_particle(m, sample, out, series):
                 evidence=radial_support(a,px,usable)
                 series.frames[-1]['edge_coverage']=evidence
                 usable=[q for q,r in zip(usable,evidence) if r>=.60]
+                selected=single_targets(a,px,usable,ps)
+                if selected!=usable:
+                    series.frames[-1]['isolation']=dict(
+                        candidates=len(usable),isolated=len(selected),
+                        expanded=all(np.linalg.norm(p.xy-c)>=.44*len(a) for p in selected))
+                usable=selected
             if previous is None and len(usable)>1:
                 penalties=surrounding_contrast(a,px,usable)
                 base=np.array([rank(t) for t in usable])
@@ -207,11 +231,27 @@ def _centre_particle(m, sample, out, series):
                 # A support can bisect a particle into two apparently small
                 # regions. Only expand when all four sides agree locally.
                 if mag==190000 and p is not None and p.diameter_nm<20 and np.median(a)>0:
-                    q=square_outline(a.astype('float32')/float(np.median(a)),px,p.xy)
+                    field=a.astype('float32')/float(np.median(a))
+                    q=square_outline(field,px,p.xy)
+                    if q is None:
+                        q=enclosing_candidate(field,px,p,ps)
+                        if q is not None:
+                            series.frames[-1]['enclosing_detection_nm']=((q.xy-p.xy)*px).tolist()
+                    if q is None and match is not None and log['zoom'] and np.linalg.norm(
+                            tracked.xy-p.xy)*px<4.:
+                        q=expanded_square(before,old_px,old,a,px,tracked)
+                        if q is not None:
+                            series.frames[-1]['enclosing_square_nm']=((q.xy-tracked.xy)*px).tolist()
                     if q is not None and q.diameter_nm>1.65*p.diameter_nm:
                         series.frames[-1]['outline_nm']=q.diameter_nm
                         p=q
                         ps.append(q)
+                if mag==190000 and p is not None:
+                    rod=short_rod(a,px,p)
+                    if rod is not None:
+                        series.frames[-1]['rod_midpoint_nm']=((rod.xy-p.xy)*px).tolist()
+                        p=rod
+                        ps.append(p)
             base=out/f'search{n}'
             annotate(a,ps,p,px,base.with_suffix('.png'))
             observe("particle", path=base.with_suffix('.png'), count=len(ps),
@@ -312,6 +352,11 @@ def large_field(m,sample,out,series):
     xy=target.xy
     np.save(out/'wide.npy',a)
     for i in range(7):
+        if detector==prisms and np.linalg.norm(xy-c)*px<32:
+            refined=prism_centre(s,px,xy,target.diameter_nm)
+            if refined is not None:
+                series.frames[-1]['contour_correction_px']=(refined-xy).tolist()
+                xy=refined
         offset=matrix(angle)@((xy-c)*px*[1,-1])
         print('wide',xy,'offset',offset,flush=True)
         if np.linalg.norm(offset)<32:break
@@ -363,6 +408,52 @@ def register_final(before, after, px, angle, offset):
         return .5*float(l-r)/d if d < -1e-8 else 0.
     delta=np.array([x+sub(*q[y,x-1:x+2]),y+sub(*q[y-1:y+2,x])])-start
     return offset+matrix(angle)@(delta*px*[1,-1]),score
+
+
+def contrast_envelope(before,after,px,angle,offset):
+    """Register the spatial extent of contrast when fine details fade at a tilt.
+
+    Use absolute local contrast, with the slow background removed a second
+    time. Require a distinct peak in both directions and agreement with the
+    signed image, which has different sensitivity to diffraction contrast.
+    """
+    n=len(before)
+    if (before.shape!=after.shape or before.shape!=(n,n) or n<256 or
+            not 0.<px<=1. or not np.isfinite(after).all()):
+        return None
+    def feature(image):
+        image=image.astype('float32')
+        high=abs(image-cv2.GaussianBlur(image,(0,0),4.))
+        return cv2.GaussianBlur(high,(0,0),4.)-cv2.GaussianBlur(high,(0,0),16.)
+    a,b=feature(before),feature(after)
+    scores=[]
+    points=[]
+    lo=int(.19*n)
+    def sub(l,c,r):
+        den=float(l)+float(r)-2*float(c)
+        return .5*float(l-r)/den if den < -1.e-8 else 0.
+    for sign,first,second in ((1,a,b),(-1,b,a)):
+        patch=first[lo:-lo,lo:-lo]
+        if patch.std()<1.e-5:
+            return None
+        q=cv2.matchTemplate(second,patch,cv2.TM_CCOEFF_NORMED)
+        _,peak,_,(x,y)=cv2.minMaxLoc(q)
+        if not peak>=.48 or min(x,y,q.shape[0]-1-x,q.shape[0]-1-y)<2:
+            return None
+        delta=np.array([x+sub(*q[y,x-1:x+2]),y+sub(*q[y-1:y+2,x])])-lo
+        cv2.circle(q,(x,y),14,0.,-1)
+        if peak<1.25*q.max():
+            return None
+        points.append(offset+sign*matrix(angle)@(delta*px*[1,-1]))
+        scores.append(peak)
+    if np.linalg.norm(points[0]-points[1])>1.2:
+        return None
+    pos=np.mean(points,axis=0)
+    patch,score=register_final(before,after,px,angle,offset)
+    if (patch is None or score<.15 or np.linalg.norm(pos-patch)>2.5
+            or np.linalg.norm(pos-offset)>RELOCK_LIMIT_NM):
+        return None
+    return dict(centre_nm=pos.tolist(),score=float(min(scores)),patch_score=float(score))
 
 
 def field_registration(before, after, px, angle, offset, expected):
@@ -428,7 +519,7 @@ def field_registration(before, after, px, angle, offset, expected):
                 reciprocal_error_nm=error)
 
 
-def local_registration(before, after, px, angle, offset, expected):
+def local_registration(before, after, px, angle, offset, expected, *, radius_nm=None):
     """Verify a weak match at two or more spatial scales around the target."""
     n=len(before)
     axes=matrix(angle)@np.diag([px,-px])
@@ -436,6 +527,10 @@ def local_registration(before, after, px, angle, offset, expected):
     r=min(int(.24*n),x,y,n-x,n-y)
     if r<n//8:
         return None
+    if radius_nm is not None:
+        r=min(r,int(radius_nm/px))
+        if r<12:
+            return None
     def features(a,scale):
         a=a.astype('float32')
         return (cv2.GaussianBlur(a,(0,0),scale)-
@@ -470,6 +565,23 @@ def local_registration(before, after, px, angle, offset, expected):
     return dict(centre_nm=np.median(points[inliers],axis=0).tolist(),
                 score=float(np.median([q[1] for q,k in zip(estimates,inliers) if k])),
                 scales_px=[q[2] for q,k in zip(estimates,inliers) if k])
+
+
+def compact_registration(before,after,px,angle,offset,patch):
+    """Exclude a nearby support edge with a reciprocal 50 nm particle crop."""
+    if not 0.<px<=1.:
+        return None
+    match=local_registration(before,after,px,angle,offset,patch,radius_nm=25.)
+    if match is None or not match['score']>=.55:
+        return None
+    pos=np.asarray(match['centre_nm'])
+    if not np.linalg.norm(pos-patch)<=1.5:
+        return None
+    back=local_registration(after,before,px,angle,pos,offset,radius_nm=25.)
+    if (back is None or not back['score']>=.55
+            or not np.linalg.norm(back['centre_nm']-offset)<=1.):
+        return None
+    return dict(centre_nm=pos,score=min(match['score'],back['score']))
 
 
 def outline_registration(before,after,px,angle,offset,expected):
@@ -613,6 +725,42 @@ def needle_relock(before, after, px, angle, ab, offset, expected, *, profile_vie
                 levels=[ref[2], found[2]])
 
 
+def held_position(last,after,px,rotation,ab,pos):
+    """Check the last registered position at fixed tilt against a fresh image."""
+    from lens_drift import held_motion
+    motion=held_motion(last,after)
+    if motion is None:
+        return None
+    shift,coherence=motion
+    a,b=ab
+    projected=matrix(rotation)@(shift*px*[1.,-1.])
+    delta=np.linalg.solve([[np.cos(b),np.sin(a)*np.sin(b)],[0.,np.cos(a)]],projected)
+    if not np.linalg.norm(delta)<=12.:
+        return None
+    # The phase estimate covers the full field. Check the local support in
+    # both directions so a substrate edge alone cannot place the particle.
+    anchor=untilt_field(last,ab,rotation,shear=True)
+    view=untilt_field(after,ab,rotation,shear=True)
+    patch,score=register_final(anchor,view,px,rotation,pos)
+    if patch is None or not score>=.18 or not np.linalg.norm(patch-pos-delta)<=3.:
+        return None
+    back,reverse=register_final(view,anchor,px,rotation,patch)
+    if back is None or not reverse>=.18 or not np.linalg.norm(back-pos)<=2.:
+        return None
+    if min(score,reverse)<.45:
+        # When contrast fades on zone, a reciprocal but weak patch needs
+        # an independently measured, matching boundary in both images.
+        if px>1. or coherence<.84:
+            return None
+        shape=outline_registration(anchor,view,px,rotation,pos,pos+delta)
+        if (shape is None or not np.linalg.norm(shape['reference_nm']-pos)<=2.
+                or not np.linalg.norm(shape['centre_nm']-pos-delta)<=2.
+                or not np.linalg.norm(shape['centre_nm']-patch)<=2.):
+            return None
+    return dict(centre_nm=(pos+delta).tolist(),drift_nm=delta.tolist(),
+                coherence=float(coherence),score=float(min(score,reverse)))
+
+
 def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predict=False,
            shared_optics=False):
     from nanobeam import point
@@ -697,9 +845,10 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
         tips = None
         patch = new
         if hold_tilt and mag == NEEDLE_MAG:
-            unreliable = new is None or score<.20 or np.linalg.norm(new-expected)>RELOCK_LIMIT_NM
+            # A strong patch can still slide along a long shaft. If its
+            # outline fades, always try both endpoint profiles at held tilt.
             tips = needle_relock(before, after, px, angle, end, offset, expected,
-                                 profile_view=view if timed and unreliable else None)
+                                 profile_view=view if timed else None)
             if tips is not None:
                 new = np.array(tips['centre_nm'])
         field=None
@@ -714,14 +863,27 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
         # immediately preceding probe check at the same pose is a second
         # reference. Require agreement of the patch and reciprocal field.
         arrival=None
-        if timed and new is None and result.get('arrival_check'):
+        same_pose=(result.get('arrival_tilt_rad') is not None
+                   and np.linalg.norm(np.subtract(result['arrival_tilt_rad'],end))<1.e-5)
+        if timed and same_pose and result.get('arrival_check'):
             index=result['arrival_check']
             folder=out/'probe'
             frame=folder/f'field-{index}.npy'
             last=np.load(frame)
-            if last.shape==view.shape:
+            pos=offset+np.asarray(result['recovered_offset_nm'])
+            held=held_position(last,after,px,angle,end,pos)
+            if held is not None:
+                centre=np.asarray(held['centre_nm'])
+                # The shaft of a long particle can match far from its tips.
+                # Prefer the held-tilt measurement over an inconsistent patch.
+                replace=new is None or np.linalg.norm(new-centre)>8.
+                if replace and (tips is not None or outline is not None):
+                    raise ValueError('Particle outline and held field disagree')
+                if replace:
+                    new,score=centre,held['score']
+                arrival=dict(check=index,held=held,replaced=bool(replace))
+            if new is None and last.shape==view.shape:
                 anchor=untilt_field(last,start,angle,shear=True)
-                pos=offset+np.asarray(result['recovered_offset_nm'])
                 alt=field_registration(anchor,view,px,angle,pos,pos)
                 patch,conf=register_final(anchor,view,px,angle,pos)
                 if (alt and alt['score']>=.25 and patch is not None and conf>=.25
@@ -761,7 +923,7 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
         if overview is not None:
             result['relock']['overview']=overview
         if timed and valid:
-            from lens_drift import velocity, drift_position, short_motion
+            from lens_drift import velocity, drift_position, short_motion, setup_delay, drift_components
             timing2={}
             again,scale,_=acquire(m,len(before),series=sequence,timing=timing2)
             interval=time.monotonic()-timing2['ceta_s']-acquired
@@ -778,15 +940,20 @@ def relock(m,reference,df,result,out,*,hold_tilt=False,reference_time=None,predi
             drift=new-expected if tips is None else np.array(tips['drift_nm'])
             if outline is not None:
                 drift+=offset-np.asarray(outline['reference_nm'])
+            if arrival is not None and 'held' in arrival:
+                drift=np.asarray(arrival['held']['drift_nm'])
             speed,weight=velocity(drift,elapsed,score,recent,interval)
+            components=drift_components(drift,elapsed,recent,interval,result.get('last_xy'))
             age=time.monotonic()-acquired
             # Predict the position at the start of the high-resolution
             # exposure. Keep all settings constant during its preflight.
-            lead=drift_position(speed,age+45.,limit=14.)
+            delay=setup_delay(timing.get('preflight_s'),interval)
+            lead=drift_position(speed,age+delay,limit=14.)
             result['relock'].update(lead_nm=lead.tolist(),
                 motion=dict(interval_s=interval, baseline_nm=drift.tolist(),
                             recent_nm=recent.tolist() if recent is not None else None,
-                            velocity_nm_s=speed.tolist(),age_s=age,
+                            velocity_nm_s=speed.tolist(),age_s=age,setup_estimate_s=delay,
+                            components=components,
                             exposure_lead_nm=lead.tolist(),
                             weight=weight,coherence=observed[1] if observed is not None else None,
                             checks=sequence.checks,frames=sequence.frames))

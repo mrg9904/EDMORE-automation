@@ -6,9 +6,21 @@ import pytest
 from eucentric import ALPHA_DIRECTION, joint_height, measure
 from filaments import filaments
 from lens_drift import (short_motion, magnification_walk, drift_position,
-                        velocity, update_position)
+                        velocity, update_position, setup_delay)
 from shapes import follow_ends, survey_needles
 from targets import local_registration, matrix, untilt_field
+
+
+def test_exposure_prediction_is_bounded_and_separate_from_readout():
+    assert setup_delay(3.,5.)==6.
+    assert setup_delay(.1,.2)==3.
+    assert setup_delay(500.,50.)==12.
+    assert setup_delay(None,np.nan)==6.
+    speed=[.15,.08]
+    lead=drift_position(speed,4.+setup_delay(3.,5.))
+    motion=dict(age_s=4.,velocity_nm_s=speed)
+    assert np.linalg.norm(lead)<2.
+    np.testing.assert_allclose(lead+update_position(motion,45.,lead),drift_position(speed,49.))
 
 
 @pytest.mark.parametrize('dx,dy', [(.25,-.55),(-.87,.21),(.01,.12)])

@@ -1,7 +1,7 @@
 <!doctype html>
 <html lang="en">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AutoZoneAxis | Gold nanoparticle walkthrough</title>
+<title>AutoZoneAxis | Zone-axis alignment</title>
 <style>
 :root{color-scheme:dark;--blue:#8dc8ff;--sea:#80e5c3;--line:#364456;--dim:#adbdce}
 *{box-sizing:border-box}body{margin:0;font:15px/1.46 'Segoe UI',system-ui,sans-serif;background:#0d1219;color:#ecf4fc}
@@ -37,7 +37,7 @@ dialog button{margin:8px 0 0;width:100%}
 @media(max-width:870px){main{padding:10px}nav{grid-template-columns:repeat(3,1fr);gap:3px}nav b{display:inline}.workspace{grid-template-columns:1fr 1fr}aside{grid-column:1/-1}figcaption small{display:none}nav button{padding:3px 8px}.bar{font-size:12px}.block{padding:4px 9px}h2{padding:8px 10px 0}header{margin-bottom:9px}.top{font-size:12px}.small{font-size:12px}#readout{min-height:0}.controls button{padding:6px 9px}}
 </style>
 <main>
-<header><div><span class="tag">AUTOZONEAXIS &nbsp; / &nbsp; RECORDED TWIN SESSION</span><h1>Gold nanoparticle &nbsp;·&nbsp; Zone-axis alignment</h1></div>
+<header><div><span class="tag">AUTOZONEAXIS &nbsp; / &nbsp; RECORDED TWIN SESSION</span><h1 id="headline">Zone-axis alignment</h1></div>
 <div class="small" id="specimen"></div></header>
 <nav id="chapters" aria-label="Jump to a stage"></nav>
 <div class="workspace">
@@ -66,7 +66,15 @@ const stages=info.tabs.map((label,j)=>{
  b.innerHTML='<b>0'+(j+1)+'</b>'+label;b.title=info.stages[j];b.disabled=i<0
  b.onclick=()=>move(i,false);$('chapters').appendChild(b);return b
 })
-words('specimen','Titan 300  /  300 kV  /  Au on holey carbon  /  Seed '+info.seed+'  /  '+info.version)
+const specimen=info.label||'Au on holey carbon'
+document.title='AutoZoneAxis | '+specimen
+if(info.highlights){
+ document.querySelector('.tag').textContent='AUTOZONEAXIS  /  RECORDED HIGHLIGHTS'
+ document.title+=' | Highlights'
+}
+words('headline',(info.material==='ZnO'?'ZnO needle':'Gold nanoparticle')+' · Zone-axis alignment')
+words('specimen','Titan 300  /  300 kV  /  '+specimen+'  /  Seed '+info.seed+'  /  '+info.version+
+ (info.beta_z_um==null?'':'  /  Beta offset '+(info.beta_z_um>0?'+':'')+info.beta_z_um+' µm'))
 const full=info.interval_s*1000, end=events.length-1
 let index=0, playing=true, remaining=full, last=performance.now()
 const number=i=>String(i).padStart(3,'0')
@@ -85,12 +93,12 @@ function move(i,go=false){
  $('twin').src=assets[d.screen];$('image').hidden=f<0;$('empty').hidden=f>=0
  if(f>=0)$('image').src=assets[events[f].frame]
  words('label',f>=0?events[f].label:'No acquisition yet')
- words('frameID',f>=0?'Action '+number(events[f].n):'')
+ words('frameID',f>=0?'Action '+number(events[f].frame_n||events[f].n):'')
  words('status',d.detector+'   ·   '+(d.imaging==='Diffraction'?'Camera length '+d.cl+' mm':d.mag?(d.mag/1000)+' kx':'Startup'))
  words('mode',d.imaging)
  words('stage',d.title);words('no','STAGE '+d.step+' / 9')
  words('action',d.action);words('why',d.why);words('readout',d.extra||'Recorded at +'+d.elapsed.toFixed(1)+' s')
- words('count','Action '+number(index+1)+' / '+events.length)
+ words('count',(info.highlights?'Highlight '+(index+1)+' / '+events.length+' · Action '+number(d.n):'Action '+number(index+1)+' / '+events.length))
  $('seek').value=index;$('prev').disabled=index===0;$('next').disabled=index===end
  stages.forEach((el,j)=>el.className=j<d.step-1?'past':j===d.step-1?'active':'')
  historyLog();time()

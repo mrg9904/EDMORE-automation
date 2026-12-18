@@ -179,52 +179,130 @@ def opposite_spots(spots, reference):
     return np.array(pairs)
 
 
-def imbalance(spots, q):
+def pair_signal(spots, q):
     values = np.full(len(q), np.nan)
+    totals = np.zeros(len(q))
     if not len(spots):
-        return values
+        return values,totals
     dist, ids = cKDTree(spots[:, :2]).query(np.stack([q, -q]))
     good = np.max(dist, axis=0)<.19
     a, b = spots[ids[:,good],2]
     values[good] = (a-b)/(a+b)
-    return values
+    totals[good] = a+b
+    return values,totals
 
 
-def weak_response(q, motion, values):
-    """Estimate a weak two-axis signal from the entire symmetric probe cross.
+def imbalance(spots, q):
+    return pair_signal(spots,q)[0]
+
+
+def log_imbalance(values):
+    """Half the log Friedel intensity ratio, omitting near-extinguished signs."""
+    ratios=np.asarray(values,dtype=float)
+    good=np.isfinite(ratios)&(abs(ratios)<=.98)
+    return np.arctanh(ratios,out=np.full_like(ratios,np.nan),where=good)
+
+
+def pooled_response(q, motion, values, totals):
+    """Pool weak pairs only when the measured rocking slopes share a scale.
+
+    Near a broad, symmetric excitation maximum, the lowest-order odd term
+    of the log ratio is proportional to |g|² (g · displacement). The two
+    alpha probes test that relation and measure its coefficient. Three
+    distinct pairs and full-rank geometry are required, even in a weak field.
+    """
+    if (len(q)<3 or len(motion)!=3 or not np.isfinite(values).all()
+            or np.max(abs(values))>.16 or not np.isfinite(totals).all()
+            or np.min(totals)<1000.):
+        return None
+    # Scaling q by 12 mrad only changes the fitted coefficient.
+    reduced=q/12.
+    g=reduced*np.sum(reduced**2,axis=1)[:,None]
+    weight=np.sqrt(np.clip(totals/30000.,.06,6.))
+    x=motion@g.T
+    y=log_imbalance(values)
+    lever=(x[1]-x[2])*weight
+    observed=(y[1]-y[2])*weight
+    if not np.isfinite(lever).all() or np.linalg.norm(lever)<.25:
+        return None
+    scale=lever@observed/(lever@lever)
+    if scale<=0 or np.linalg.norm(observed-scale*lever)>.32*np.linalg.norm(observed):
+        return None
+    jac=g*scale
+    design=jac*weight[:,None]
+    if np.linalg.cond(design)>6:
+        return None
+    intercept=(y-motion@jac.T).mean(axis=0)
+    delta=np.linalg.lstsq(design,intercept*weight,rcond=None)[0]
+    residual=(y-(motion+delta)@jac.T)*weight
+    noise=max(.002,np.linalg.norm(residual)/np.sqrt(y.size-3))
+    uncertainty=noise*np.sqrt(np.trace(np.linalg.inv(design.T@design))/len(y))
+    if (noise>.006 or uncertainty>.38 or not np.isfinite(delta).all()
+            or np.linalg.norm(delta)>1.5):
+        return None
+    return delta,np.arange(len(q)),jac,noise/weight,float(uncertainty)
+
+
+def weak_response(q, motion, values, *, bounded=False, log_ratio=False):
+    """Estimate a two-axis response from measured probe offsets.
 
     In local two-beam geometry the imbalance derivative of each reflection
     is parallel to its projected scattering vector. Fit its own signed slope,
     reject transverse/nonlinear responses, then combine the usable rows.
     """
+    if log_ratio:
+        # A steep response can saturate the normalised difference well
+        # before the log ratio stops following the excitation error.
+        values=log_imbalance(values)
+    # A third measured pair allows a shallower direction to contribute.
+    # Keep the usual angular and slope-to-noise tests on all three rows.
+    redundant=log_ratio and bounded
+    lever=.20 if redundant else .25
     unit = q/np.linalg.norm(q,axis=1)[:,None]
     rows, intercepts, noise, selected = [],[],[],[]
     for i,u in enumerate(unit):
         y = values[:,i]
-        if not np.isfinite(y).all() or np.max(abs(y))>.35:
+        if not np.isfinite(y).all() or (not log_ratio and np.max(abs(y))>.35):
             continue
         x = motion@u
         design = np.column_stack([x,np.ones(len(x))])
         slope,centre = np.linalg.lstsq(design,y,rcond=None)[0]
         residual = y-(slope*x+centre)
         sigma = max(.001, float(np.sqrt(np.sum(residual**2)/(len(y)-2))))
-        if abs(slope)<.0035 or abs(slope)*np.ptp(x)<4*sigma:
+        if log_ratio:
+            sigma=max(sigma,.003,.015*abs(slope))
+            if (len(y)!=3 or abs(u[1])<lever or abs(slope)<.01 or abs(slope)*np.ptp(x)<6*sigma
+                    or abs(y[0]-.5*(y[1]+y[2]))>.26*abs(slope*u[1])):
+                continue
+        elif abs(slope)<.0035 or abs(slope)*np.ptp(x)<4*sigma:
             continue
         rows.append(slope*u)
         intercepts.append(centre)
         noise.append(sigma)
         selected.append(i)
-    if len(rows)<2:
+    if len(rows)<(3 if redundant else 2):
         raise UnreliableZone('Not enough resolved angular gradients')
     j = np.array(rows)
     s = np.array(noise)
     a = j/s[:,None]
-    if np.linalg.cond(a)>25 or np.linalg.cond(unit[selected])>6:
+    condition = np.linalg.cond(a)
+    geometry = np.linalg.cond(unit[selected])
+    if condition>25 or geometry>6:
         raise UnreliableZone('Angular gradients do not span both axes')
     sigma_angle = float(np.sqrt(np.trace(np.linalg.inv(a.T@a))/len(values)))
     delta = np.linalg.lstsq(a,intercepts/s,rcond=None)[0]
-    if not np.isfinite(delta).all() or sigma_angle>.32 or np.linalg.norm(delta)>1.5:
+    if not np.isfinite(delta).all() or not np.isfinite(sigma_angle) or sigma_angle>.32:
         raise UnreliableZone('Uncertain weak-signal correction')
+    if log_ratio and (condition>20. or sigma_angle>.24
+                      or np.max(abs(a@delta-intercepts/s))>4.):
+        raise UnreliableZone('Inconsistent log intensity gradients')
+    if np.linalg.norm(delta)>1.5:
+        # A larger estimate may justify a bounded experiment. It can never
+        # authorize moving straight to the extrapolated zero of the fit.
+        scatter = np.max(abs(a@delta-intercepts/s))
+        if (not bounded or np.linalg.norm(delta)>3. or sigma_angle>.16 or
+                geometry>4 or condition>12 or scatter>2.5):
+            raise UnreliableZone('Uncertain weak-signal correction')
     return delta, np.array(selected), j, s, sigma_angle
 
 

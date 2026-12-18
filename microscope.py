@@ -27,6 +27,12 @@ def observe(event, **data):
         callback(event, **data)
 
 
+def blanker(m):
+    """Use the dedicated AutoScript blanker when the client exposes it."""
+    optics=m.optics
+    return getattr(optics,'blanker',optics)
+
+
 def plan(screen, current, seconds=0.05, max_exposure=0.5):
     # Flucam covers a round region of the full frame. Use both its calibrated
     # brightness and the measured current divided by the effective lit area.
@@ -112,7 +118,7 @@ def preflight(m, size, max_exposure, *, for_series=False):
         info["current_factor"] = None
         if upper < LIMIT and exposure >= .01:
             info.update(current_factor=factor, upper_rate=upper, exposure_s=exposure)
-    observe("preflight", info=info, size=size)
+    observe("preflight", info=info, size=size, image=flu.data)
     return info
 
 

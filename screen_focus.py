@@ -86,6 +86,8 @@ def autofocus(m,out,predicted):
     t0 = time.monotonic()
     o = m.optics
     initial = o.intensity
+    start = o.focusing.tem.defocus
+    bias = 0.
     entry = dict(accepted=False,predicted_nm=predicted)
     try:
         m.detectors.screen.insert()
@@ -93,6 +95,20 @@ def autofocus(m,out,predicted):
                 o.aperture_mechanisms.get_mechanism('C2').aperture.name!='150'):
             raise ValueError('Focus optics unavailable')
         set_mag(m,190000)
+        if abs(predicted)>100.:
+            # Keep both discs in their calibrated range after a large
+            # beta walk. Approach the biased setting from below, just as
+            # for the final image, and measure only the remaining defocus.
+            bias=float(np.clip(-predicted,-2500.,2500.))
+            if bias<0.:
+                o.focusing.tem.defocus=(bias-200.)*1.e-9
+            o.focusing.tem.defocus=bias*1.e-9
+            readback=o.focusing.tem.defocus*1.e9
+            if not abs(readback-bias)<.5:
+                raise ValueError('Focus bias readback outside tolerance')
+            bias=readback
+            entry['bias_nm']=bias
+            observe('focus_bias',nm=bias)
         frames = []
         for sign in (1,-1):
             o.intensity = CROSSOVER+sign*DELTA
@@ -103,12 +119,18 @@ def autofocus(m,out,predicted):
             frames.append(frame)
             observe('focus_disc',sign=sign,image=frame)
         np.save(out/'focus_discs.npy',np.asarray(frames,dtype='uint16'))
-        measured,fit = estimate(*frames,px,predicted)
+        residual,fit = estimate(*frames,px,predicted+bias)
+        measured=residual-bias
+        if bias:
+            entry['residual_nm']=residual
         entry.update(accepted=True,measured_nm=measured,px_nm=px,**fit)
     except ValueError as exc:
         entry['reason'] = str(exc)
         measured = predicted
     finally:
+        if bias:
+            o.focusing.tem.defocus=start
+            observe('focus_restore',nm=start*1.e9)
         o.intensity = initial
         entry['seconds'] = time.monotonic()-t0
         (out/'focus.json').write_text(json.dumps(entry,indent=2))

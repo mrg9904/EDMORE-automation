@@ -7,8 +7,8 @@ import pytest
 from scipy.spatial.transform import Rotation
 
 from alpha_index import estimate
-from orientation import lattice, rot
-from probe_lock import TargetLost, footprint
+from orientation import lattice, nearest, rot
+from probe_lock import TargetLost, WeakField, footprint
 from targets import matrix
 from tracked_zones import survey_groups, local_refine, sufficient
 import tilt_tracking as tracking
@@ -18,6 +18,27 @@ from zones_refine import UnreliableZone
 def pattern():
     rng = np.random.default_rng(23)
     return cv2.GaussianBlur(rng.normal(500.,80.,(512,512)).astype('float32'),(0,0),1.6)
+
+
+def test_nearest_zone_minimises_actual_angle_between_optical_axes():
+    cell,_=lattice('Fe2O3')
+    rotation=Rotation.from_rotvec([.6061919,1.1043947,-.6241313]).as_matrix()
+    start=np.deg2rad([0.,-3.5])
+    pole,uvw=nearest(rotation,cell,start)
+    # This pair is ordered differently by a Euclidean norm in stage angles.
+    other=rotation@([-2.,1.,0.]@cell)
+    ray=rot(*start)[2]
+    assert abs(ray@rot(*pole)[2])>abs(ray@other)/np.linalg.norm(other)
+    np.testing.assert_array_equal(np.abs(uvw),[3,0,1])
+    np.testing.assert_allclose(np.degrees(pole),[-21.95814,-10.22863],atol=.0001)
+
+
+@pytest.mark.parametrize('mag,beta,scale,rotation',[
+    (190000,2.,46000,83.74),(94000,-8.,28500,83.7769),
+    (17500,-9.,17500,83.63),(28500,3.,28500,83.63)])
+def test_long_beta_leg_uses_a_wider_fixed_field(mag,beta,scale,rotation):
+    ref=(None,None,None,mag,83.63)
+    assert tracking.tracking_field(ref,np.deg2rad(beta))==(scale,rotation)
 
 
 def render(image, delta, initial, actual, px=2.5, angle=83.74):
@@ -64,6 +85,19 @@ def test_partially_obscured_disc_still_requires_valid_width_and_centre():
             footprint(bad,px,23)
 
 
+def test_partial_shadow_can_bias_a_plausible_half_height_disc():
+    from nanobeam import ellipse
+    y,x=np.indices((512,512))-255.5
+    px=.609
+    a=np.where(np.hypot(x,y)*px<23.,4000.,0.)
+    a[x*px>12.]*=.39
+    image=cv2.GaussianBlur(a,(0,0),1.5)
+    c,r,ast=ellipse(image,px)
+    assert abs(r-23.)<4. and np.linalg.norm(ast)<3. and np.linalg.norm(c)>2.
+    centre,r,_,method=footprint(image,px,23.)
+    assert method=='multiple_contours' and np.linalg.norm(centre)<.7
+
+
 @pytest.mark.parametrize('height,goal,drop', [(10000.,6.,None),(-10000.,-5.,None),
                                              (0.,-5.,None),(15000.,3.,'first'),
                                              (10000.,6.,'after_prediction')])
@@ -76,7 +110,7 @@ def test_unknown_beta_signed_walk_backlash_and_retry(tmp_path,monkeypatch,height
     m = SimpleNamespace(specimen=SimpleNamespace(stage=stage))
     verified, frames, movement = [],[],[]
     lost_at = []
-    lock = SimpleNamespace(m=m,out=tmp_path,angle=lambda:angle.copy(),optics={'profiles':{150:{}}},
+    lock = SimpleNamespace(m=m,out=tmp_path,angle=lambda:angle.copy(),optics={'profiles':{150:{}}},radius=17.,
                            reference=(None,None,None,190000,84.21),history=[{'position_nm':[0.,0.]}],
                            verify=lambda reason,**kw:verified.append(reason))
     tracker = tracking.TiltTracker(lock)
@@ -100,8 +134,7 @@ def test_unknown_beta_signed_walk_backlash_and_retry(tmp_path,monkeypatch,height
             lost_at.append(angle[1])
             im *= 0
         return im, 2.5, {}
-    for name,fn in dict(tilt=tilt,move_nm=move,acquire=acquire,survey=lambda *a,**k:None,
-                        set_mag=lambda *a:None).items():
+    for name,fn in dict(tilt=tilt,move_nm=move,acquire=acquire,survey=lambda *a,**k:None).items():
         monkeypatch.setattr(tracking,name,fn)
     target=np.deg2rad(goal)
     tracker.beta(target)
@@ -111,6 +144,9 @@ def test_unknown_beta_signed_walk_backlash_and_retry(tmp_path,monkeypatch,height
     assert tracker.focus_nm(target)==pytest.approx(height*(1-np.cos(target)),abs=.4)
     assert abs(height*(np.sin(target)-np.sin(initial[1]))-pos[0])<6.
     records=json.loads((tmp_path/'tracking/travel.json').read_text())
+    centres=[r for r in records if r['event']=='centred']
+    assert centres and not centres[-1]['transit'] and all(r['transit'] for r in centres[:-1])
+    assert all(np.linalg.norm(r['residual_nm'])<=.6*lock.radius for r in centres)
     assert len(lost_at)==sum(e['event']=='rollback' for e in records)==int(bool(drop))
     if abs(height)==10000.:
         assert any(e['event']=='predict_xy' for e in records)
@@ -127,6 +163,31 @@ def test_unknown_beta_signed_walk_backlash_and_retry(tmp_path,monkeypatch,height
                 assert records[index+2]['event']=='registered'
     assert len({p[1] for p in frames})>2
     assert all(abs(e['step_deg'])<1.251 for e in records if e['event']=='centred')
+
+
+@pytest.mark.parametrize('radius,px,limit',[(17.,2.5,10.2),(23.,2.5,12.8),(23.,6.66,13.8)])
+def test_beta_transit_keeps_measured_residual_and_arrival_recentres(monkeypatch,radius,px,limit):
+    t=tracking.TiltTracker.__new__(tracking.TiltTracker)
+    stage=SimpleNamespace(position=SimpleNamespace(x=0.,y=0.))
+    t.m=SimpleNamespace(specimen=SimpleNamespace(stage=stage))
+    t.n,t.px,t.gain=512,px,1.
+    t.lock=SimpleNamespace(radius=radius)
+    t.offset=np.array([1.,0.])
+    t.log=lambda *args,**kw:None
+    def move(m,x,y):
+        stage.position=SimpleNamespace(x=x*1.e-9,y=y*1.e-9)
+    monkeypatch.setattr(tracking,'move_nm',move)
+    checks=[]
+    def measure(prediction):
+        checks.append(prediction)
+        return -t.offset.copy()
+    t._measure=measure
+    assert t.centring_limit(True)==pytest.approx(limit)
+    residual=t._centre(np.array([8.,0.]),transit=True)
+    assert not checks and stage.position.x==0.
+    np.testing.assert_array_equal(residual,[8.,0.])
+    np.testing.assert_array_equal(t._centre(residual),-t.offset)
+    assert len(checks)==1 and stage.position.x==pytest.approx(9.e-9)
 
 
 @pytest.mark.parametrize('sample,phase',[('Au_on_holey_carbon','Au'),('MgO_small_cubes','MgO'),
@@ -151,9 +212,11 @@ def test_recover_double_tilt_from_alpha_only(sample,phase):
 
 def test_secondary_scan_only_after_fixed_beta_groups():
     groups=list(survey_groups(.04))
-    assert list(np.cumsum([len(group) for _,group in groups]))==[9,12,13,17,21,25,33,42]
+    assert list(np.cumsum([len(group) for _,group in groups]))==[7,9,11,13,15,17,21,25,33,42]
     assert all(b==.04 for b,_ in groups[:-1])
     assert len(set(x for _,group in groups[:-1] for x in group))==33
+    assert sorted(x for _,group in groups[:4] for x in group)==list(range(-4,9))
+    assert sorted(x for _,group in groups[:8] for x in group)==list(range(-12,13))
     assert groups[-1][0]!=.04
 
 
@@ -174,6 +237,66 @@ def test_alpha_cadence_uses_increment_and_not_initial_bias():
     assert tracker.alpha_interval()==15.
     after['before_xy_nm']=[35.,0.]
     assert tracker.alpha_interval()==5.
+
+
+def test_early_sweep_accounts_for_accumulated_alpha_travel(tmp_path):
+    angle=np.radians([0.,2.])
+    history=[dict(position_nm=[0.,0.],tilt_deg=[0.,2.])]
+    def verify(reason):
+        history.append(dict(position_nm=[0.,0.],tilt_deg=np.degrees(angle).tolist(),
+                            reason=reason,displacement_nm=[0.,0.]))
+    lock=SimpleNamespace(m=None,out=tmp_path,reference=(None,None,None,190000),
+                         angle=lambda:angle.copy(),history=history,radius=17.,verify=verify)
+    tracker=tracking.TiltTracker(lock)
+    def move(ab):
+        angle[:]=ab
+        return angle.copy()
+    tracker.move=move
+    sequence=list(next(survey_groups(angle[1]))[1])
+    for a in sequence:
+        tracker.alpha(np.radians(a))
+    assert len(history)==2
+    crossing=15.-2*abs(sequence[0])
+    np.testing.assert_allclose(history[-1]['tilt_deg'],[crossing,2.])
+    assert tracker.history[-1]['alpha_path_deg']==pytest.approx(15.)
+    assert np.degrees(tracker.alpha_path)==pytest.approx(sequence[-1]-crossing)
+
+
+@pytest.mark.parametrize('mode',['faded','contradiction','moved','repeated'])
+def test_alpha_retreat_only_on_weak_image_before_xy(tmp_path,mode):
+    angle=np.radians([0.,2.])
+    path=[angle.copy()]
+    checks=[]
+    lock=SimpleNamespace(m=None,out=tmp_path,reference=(None,None,None,190000),
+                         angle=lambda:angle.copy(),history=[dict(position_nm=[0.,0.])])
+    tracker=tracking.TiltTracker(lock)
+    def move(ab):
+        angle[:]=ab
+        path.append(angle.copy())
+        return angle.copy()
+    def verify(reason):
+        checks.append(reason)
+        lock.history.append(dict(position_nm=[0.,0.],reason=reason))
+        if mode=='moved':
+            lock.history[-1]['xy_readback_nm']=[3.,2.]
+        if mode=='contradiction':
+            raise TargetLost('Conflicting fields')
+        if len(checks)==1 or mode=='repeated':
+            raise WeakField('Insufficient contrast')
+    tracker.move=move
+    lock.verify=verify
+    target=np.radians(-12.)
+    if mode=='faded':
+        np.testing.assert_allclose(tracker.alpha(target),[target,np.radians(2.)])
+        assert checks==['alpha_interval','alpha_recovery']
+        assert tracker.last_checked[0]==pytest.approx(np.radians(-5.5))
+        assert tracker.history[-2]['event']=='alpha_retreat'
+    else:
+        with pytest.raises(TargetLost):
+            tracker.alpha(target)
+        assert len(checks)==(2 if mode=='repeated' else 1)
+    assert max(abs(np.diff(np.degrees(path)[:,0])))<=1.+1.e-8
+    np.testing.assert_allclose(np.degrees(path)[:,1],2.)
 
 
 def test_predictive_motion_requires_consistent_signed_observations():
@@ -270,6 +393,7 @@ def test_large_beta_goal_is_absolute_and_alpha_is_subdivided():
         positions.append(angle.copy())
         return angle.copy()
     t.last_checked=angle.copy()
+    t.alpha_path=0.
     t.move=move
     t.check=checks.append
     t.beta=lambda goal:goal

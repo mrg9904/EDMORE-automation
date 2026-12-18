@@ -46,6 +46,38 @@ def short_motion(before, after):
     return shift,coherence
 
 
+def held_motion(before,after):
+    """Measure drift from two images at the same tilt and survey scale."""
+    if (before.shape!=after.shape or before.ndim!=2 or before.shape[0]!=before.shape[1]
+            or len(before)<64 or not np.isfinite(before).all() or not np.isfinite(after).all()):
+        return None
+    n=len(before)
+    win=cv2.createHanningWindow((n,n),cv2.CV_32F)
+    def texture(frame):
+        a=frame.astype('float32')
+        return a-cv2.GaussianBlur(a,(0,0),6.)
+    a,b=texture(before),texture(after)
+    coarse,q=cv2.phaseCorrelate(a,b)
+    initial,quality=cv2.phaseCorrelate(a.copy(),b.copy(),win)
+    if (not min(q,quality)>.18 or not np.linalg.norm(np.subtract(coarse,initial))<.95
+            or not np.linalg.norm(initial)<.055*n):
+        return None
+    # Remove the integral shift before measuring the residual phase. A
+    # displacement of several pixels would wrap the high-frequency phase.
+    integer=np.rint(initial).astype(int)
+    aligned=np.roll(b,-integer[::-1],axis=(0,1))
+    cross=rfft2(aligned*win)*np.conj(rfft2(a*win))
+    fine=phase_motion(cross,n,percentile=90,cap=100.,initial=initial-integer)
+    if fine is None:
+        return None
+    residual,coherence=fine
+    shift=integer+residual
+    if (not coherence>=.72 or not np.linalg.norm(shift-initial)<.85
+            or not np.linalg.norm(shift-coarse)<.85):
+        return None
+    return shift,coherence
+
+
 def phase_motion(cross, n, *, limit=.27, percentile=85, cap=12., initial=(0.,0.)):
     """Fit residual xy translation to phases of a windowed real cross spectrum."""
     y=fftfreq(n)[:,None]
@@ -94,6 +126,14 @@ def velocity(displacement, elapsed, quality, recent, interval):
     return speed*min(1.,.27/max(np.linalg.norm(speed),1.e-9)),weight
 
 
+def setup_delay(preflight,interval):
+    """Forecast the delay to exposure from the latest screen and camera timings."""
+    # Allow for the magnification change and current measurement. The screen
+    # read at the survey scale and the last camera interval both reflect load.
+    valid=[t for t in (preflight,interval) if t is not None and np.isfinite(t) and t>0.]
+    return 2.+float(np.clip(np.mean(valid),1.,10.)) if valid else 6.
+
+
 def drift_position(speed, seconds, *, limit=22.):
     """Displacement for a decaying drift velocity on the calibrated column."""
     tau=120.
@@ -104,12 +144,108 @@ def drift_position(speed, seconds, *, limit=22.):
     return move*min(1.,limit/max(np.linalg.norm(move),1.e-9))
 
 
+def drift_components(displacement,elapsed,recent,interval,last_xy):
+    """Separate short mechanical settling from slower thermal motion.
+
+    Model the measured velocity as a slowly decaying vector minus the
+    contribution of the latest stage translation. The gain and relaxation
+    times are calibrated for this column, independently of specimen type.
+    """
+    delta=np.asarray(displacement,float)
+    if (delta.shape!=(2,) or not np.isfinite(delta).all() or not 7.<elapsed<65.
+            or np.linalg.norm(delta)>.55*elapsed):
+        return None
+    settling=np.zeros(2)
+    if last_xy is not None:
+        direction=np.asarray(last_xy['step_nm'],float)
+        age=last_xy['age_s']
+        if (not np.isfinite(age) or age<0. or direction.shape!=(2,)
+                or not np.isfinite(direction).all() or np.linalg.norm(direction)<.5):
+            return None
+        settling=.19*np.exp(-(age+elapsed)/30.)*direction/np.linalg.norm(direction)
+    # Convert average velocities on the preceding interval to their values
+    # at the time of the first relock exposure.
+    thermal=(delta+settling*30.*np.expm1(elapsed/30.))/(155.*np.expm1(elapsed/155.))
+    corroborated=False
+    if recent is not None and .4<interval<10.:
+        local=np.asarray(recent,float)/interval+settling
+        if local.shape==(2,) and np.linalg.norm(local-thermal)<.23:
+            # Reserve the rapid-drift path for two independent measurements.
+            # Both measured rates must exceed the single-rate cap, agree in
+            # direction and remain below the original outlier limit.
+            long=delta/elapsed
+            short=local-settling
+            a,b=np.linalg.norm(long),np.linalg.norm(short)
+            corroborated=bool(.27<a<=.55 and .27<b<=.55 and long@short>.9*a*b)
+            thermal+=.30*(local-thermal)
+    # A final magnification change adds a small thermal transient.
+    thermal*=1.08
+    rapid=bool(np.linalg.norm(thermal)>.55)
+    if not np.isfinite(thermal).all() or (rapid and not corroborated):
+        return None
+    thermal*=min(1.,.44/max(np.linalg.norm(thermal),1.e-9))
+    model=dict(thermal_nm_s=thermal.tolist(),settling_nm_s=settling.tolist())
+    if rapid:
+        model['rapid_confirmed']=True
+    return model
+
+
+def forecast(motion,seconds):
+    """Integrate both fitted drift rates up to the planned exposure or readout."""
+    model=motion.get('components')
+    if not model or not np.isfinite(seconds) or seconds<0.:
+        return drift_position(motion['velocity_nm_s'],seconds)
+    slow=np.asarray(model['thermal_nm_s'])
+    fast=np.asarray(model['settling_nm_s'])
+    if (slow.shape!=(2,) or fast.shape!=(2,) or not np.isfinite([slow,fast]).all()
+            or np.linalg.norm(slow)>.441 or np.linalg.norm(fast)>.191):
+        return drift_position(motion['velocity_nm_s'],seconds)
+    move=-slow*155.*np.expm1(-seconds/155.)+fast*30.*np.expm1(-seconds/30.)
+    limit=motion.get('forecast_limit_nm',22.)
+    if not 0.<limit<=40.:
+        limit=22.
+    return move*min(1.,limit/max(np.linalg.norm(move),1.e-9))
+
+
+def delayed_exposure(motion, elapsed, screen_seconds):
+    """Forecast the position after a slow screen check and a fresh qualification."""
+    if (not np.isfinite([elapsed,screen_seconds]).all() or screen_seconds<15.
+            or elapsed<screen_seconds):
+        return None
+    age=motion['age_s']+elapsed
+    speed=np.asarray(motion['velocity_nm_s'])
+    old=np.asarray(motion['exposure_lead_nm'])
+    if (speed.shape!=(2,) or old.shape!=(2,) or not np.isfinite(age) or age<0.
+            or not np.isfinite([speed,old]).all() or np.linalg.norm(speed)>.271):
+        return None
+    # A slow first screen frame can move the target by several nm. Any
+    # change to image shift requires an additional screen qualification.
+    remaining=forecast(motion,age)-old
+    if not np.linalg.norm(remaining)>=3.:
+        return None
+    estimate=forecast(motion,age+screen_seconds)
+    if not np.isfinite(estimate).all():
+        return None
+    return estimate
+
+
 def update_position(motion, elapsed, exposure_lead):
     """Keep the field centred after a long readout, including on a slow PC."""
     old=np.asarray(exposure_lead,float)
     seconds=motion['age_s']+elapsed
-    new=drift_position(motion['velocity_nm_s'],seconds)
+    new=forecast(motion,seconds)
     delta=new-old
+    model=motion.get('components') or {}
+    if (model.get('rapid_confirmed') and 'screen_step_nm' in motion
+            and motion.get('forecast_limit_nm') in (32.,40.) and np.isfinite(seconds) and seconds>0):
+        # Only the incremental readout adjustment is applied at this point.
+        # Keep its 12 nm limit, independent of the bounded exposure lead.
+        thermal=np.asarray(model['thermal_nm_s'])
+        settling=np.asarray(model['settling_nm_s'])
+        if (thermal.shape==(2,) and settling.shape==(2,) and
+                np.linalg.norm(thermal)<=.441 and np.linalg.norm(settling)<=.191):
+            full=-155.*thermal*np.expm1(-seconds/155.)+30.*settling*np.expm1(-seconds/30.)
+            delta=full-old
     distance=np.linalg.norm(delta)
     if distance<.75 or not np.isfinite(distance):
         return np.zeros(2)

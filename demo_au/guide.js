@@ -99,7 +99,7 @@
     <div id="capture"><span>Waiting for the first exposure</span><img hidden alt="Latest detector image"></div>
     <section id="watch" class="v-jeol" lang="en">
       <header><span id="watchStep"></span><h3>Starting the Twin</h3><span id="watchStatus"></span></header>
-      <div class="lines" aria-live="polite"><b>Action</b><span id="operation">Connecting to the local simulator...</span><b>Motivation</b><span id="reason">Prepare an isolated Au experiment.</span></div>
+      <div class="lines" aria-live="polite"><b>Action</b><span id="operation">Connecting to the local simulator...</span><b>Motivation</b><span id="reason">Prepare a dedicated local microscope.</span></div>
       <nav>
         <button data-key=" ">Pause<kbd>Space</kbd></button>
         <button data-key="d">Continuous scan<kbd>D</kbd></button>
